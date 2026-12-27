@@ -1,30 +1,49 @@
 # Toknix
 
-![status](https://img.shields.io/badge/status-arena%20ready-blue)
+![status](https://img.shields.io/badge/status-v0.2--dev-blue)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-Depurador **local-first**, multiplataforma (Linux/macOS) y **cero-Docker** de **KV-Cache / Prefix Caching** y **Tool-Schema Drift** para agentes de IA y modelos locales (`llama.cpp`, Ollama, LM Studio, vLLM) + APIs compatibles (OpenAI / Anthropic).
-
-> **Estado actual:** Arena de trabajo inicializada (`0.1.0-dev`). La lógica del MVP se implementará según [`ROADMAP.md`](ROADMAP.md).
+Depurador **local-first**, multiplataforma (Linux/macOS) y **cero-Docker** de **KV-Cache / Prefix Caching** y **Tool-Schema Drift** para agentes de IA y modelos locales (`Ollama`, `llama.cpp`, `vLLM`) + APIs compatibles (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages).
 
 ## Instalación (desarrollo)
 
 ```bash
-uv sync --all-extras
+uv sync --frozen --extra dev --extra tokens
 ```
+
+## Quickstart
+
+```bash
+# 1. Verifica conectividad y telemetría de caché real en tu backend
+toknix doctor --upstream http://127.0.0.1:11434 --model llama3.1:8b
+
+# 2. Captura tráfico sin tocar tu shell (puerto efímero local)
+toknix wrap --upstream http://127.0.0.1:11434 --db session.sqlite -- <tu-agente>
+
+#    ...o levanta el proxy directamente en modo transparente fail-open
+toknix proxy --upstream http://127.0.0.1:11434 --host 127.0.0.1 --port 8787 --db session.sqlite
+
+# 3. Diagnóstico forense, diff, simulación What-If y reporte HTML autocontenido
+toknix analyze session.sqlite --block-size 16
+toknix diff session.sqlite 1 2 --block-size 16
+toknix simulate session.sqlite --block-size 16
+toknix gate session.sqlite --min-prefix-reuse 0.85 --max-tool-drift 0
+toknix report session.sqlite -o xray.html
+```
+
+## Benchmarks reproducibles
+
+```bash
+python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/toknix_demo
+```
+
+Ver [`benchmarks/README.md`](benchmarks/README.md) para correr los mismos 5 escenarios contra Ollama, `llama-server` o `vLLM` reales.
 
 ## Verificación local
 
 ```bash
 ./tools/gate.sh
-```
-
-## Quickstart *(placeholder)*
-
-```bash
-toknix --version
-toknix --help
 ```
 
 ## Gobernanza y Arquitectura
