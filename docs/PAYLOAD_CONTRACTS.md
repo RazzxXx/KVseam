@@ -1,21 +1,96 @@
 # Payload Contracts
 
-Plantilla para documentar los contratos exactos de request/response y eventos SSE soportados por `toknix`.
+Contratos exactos de request, response y streaming SSE/NDJSON soportados por `toknix`.
+
+## Formato Canónico de Prefijo (`raw_prefix_bytes`)
+
+`parse_request_payload()` construye `raw_prefix_bytes` en orden estricto de prefijo KV-cache (UTF-8, líneas terminadas en `\n`, JSON compacto con `sort_keys=True, separators=(",", ":"), ensure_ascii=False`):
+
+```text
+SYS:{"cache_control":<str|null>,"text":<str>}
+TOOL:{"description":<str>,"name":<str>,"parameters":<canonical-json-str>}
+MSG:{"content":<str>,"name":<str|null>,"role":<str>,"tool_call_id":<str|null>}
+```
+
+Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools` (en el mismo orden) y los mensajes previos, y únicamente agrega mensajes al final, `turn_n1.raw_prefix_bytes.startswith(turn_n.raw_prefix_bytes)` es `True` byte-a-byte.
+
+`prefix_hash` es el SHA-256 hex en minúsculas de `raw_prefix_bytes`.
+
+## Provenance de Tokens (`TokenCountMode`)
+
+- `backend_reported`: cifra entregada directamente por el proveedor o motor de inferencia (`usage`, `timings`, `prompt_eval_count`).
+- `exact_tiktoken`: conteo exacto usando `tiktoken.encoding_for_model(model)` **únicamente** para familias OpenAI conocidas (`gpt-*`, `chatgpt-4o*`, `text-embedding-*`, `o1`/`o3`/`o4`, `davinci`/`curie`/`babbage`/`ada`).
+- `estimated_char_heuristic`: estimación conservadora `max(1, (len(text) + 3) // 4)` (0 si `text == ""`). Se usa siempre para modelos no-OpenAI (Claude, Llama, Qwen, Mistral, DeepSeek, desconocidos) o si `tiktoken` / su vocabulario no está disponible.
+
+---
 
 ## OpenAI Chat Completions (`/v1/chat/completions`)
 
-- Request payload: *(por documentar)*
-- Response / SSE chunks: *(por documentar)*
-- Campos de caché / uso de tokens: *(por documentar)*
+- **Detección:** path termina en `/chat/completions` (ignorando query string y `/` final).
+- **Request payload:**
+  - `system_blocks`: mensajes iniciales consecutivos con `role` en `{"system", "developer"}`. Mensajes `system`/`developer` posteriores se preservan dentro de `messages` para no alterar el orden real del prefijo.
+  - `tools`: arreglo `tools` (`{"type": "function", "function": {"name", "description", "parameters"}}` o forma plana) y campo legacy `functions`, preservando el índice original.
+  - `messages`: mensajes restantes con `role`, `content` (texto directo o JSON canónico para listas de bloques; si contiene `tool_calls`, `function_call` o `images`, se envuelve de forma canónica), `name` y `tool_call_id`.
+- **Response / SSE chunks:**
+  - TTFT útil en SSE: primer chunk con `choices[].delta.content`, `choices[].delta.tool_calls`, `choices[].delta.reasoning_content` o `choices[].delta.reasoning` no vacíos.
+  - Se ignoran líneas vacías, comentarios `:` y `data: [DONE]`.
+- **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
+  - `usage.prompt_tokens` -> `prompt_tokens`
+  - `usage.prompt_tokens_details.cached_tokens` -> `cached_tokens`
+  - `usage.completion_tokens` -> `completion_tokens`
+  - Compatibilidad `llama.cpp` (`timings`):
+    - `timings.cache_n` -> `cached_tokens` (si `usage.prompt_tokens_details.cached_tokens` no está presente)
+    - `timings.cache_n + timings.prompt_n` -> `prompt_tokens` (si `usage.prompt_tokens` no está presente)
+    - `timings.predicted_n` -> `completion_tokens` (si `usage.completion_tokens` no está presente)
+
+---
 
 ## OpenAI Responses API (`/v1/responses`)
 
-- Request payload: *(por documentar)*
-- Response / SSE events: *(por documentar)*
-- Campos de caché / uso de tokens: *(por documentar)*
+- **Detección:** path termina en `/responses`.
+- **Request payload:**
+  - `system_blocks`: campo top-level `instructions` (string) más items iniciales consecutivos de `input` con `role` en `{"system", "developer"}`.
+  - `tools`: herramientas `function` (planas o anidadas) y built-in (el `name` cae a `type`).
+  - `messages`: `input` como string único (`role="user"`) o lista de items (`message`, `function_call`, `function_call_output`, strings).
+- **Response / SSE events:**
+  - TTFT útil en SSE: eventos `response.output_text.delta`, `response.function_call_arguments.delta` o `response.reasoning_summary_text.delta`.
+  - Telemetría leída de `response.usage` en `response.completed` o `usage` en respuesta JSON.
+- **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
+  - `usage.input_tokens` -> `prompt_tokens`
+  - `usage.input_tokens_details.cached_tokens` -> `cached_tokens`
+  - `usage.output_tokens` -> `completion_tokens`
 
-## Anthropic Messages SSE (`/v1/messages`)
+---
 
-- Request payload: *(por documentar)*
-- Response / SSE events: *(por documentar)*
-- Campos de caché / uso de tokens (`cache_read_input_tokens`, `cache_creation_input_tokens`, etc.): *(por documentar)*
+## Anthropic Messages (`/v1/messages`)
+
+- **Detección:** path termina en `/messages`.
+- **Request payload:**
+  - `system_blocks`: `system` como string o lista de bloques (preservando `cache_control.type`, por ejemplo `"ephemeral"`).
+  - `tools`: arreglo `tools` con `name`, `description` e `input_schema` canonicalizado en `parameters_canonical_json`.
+  - `messages`: arreglo `messages` con `role` y `content` (string o lista ordenada de bloques `text`, `tool_use`, `tool_result`, etc.).
+- **Response / SSE events:**
+  - TTFT útil en SSE: evento `content_block_delta` con `delta.text`, `delta.partial_json` o `delta.thinking` no vacíos.
+  - Acumulación dividida entre `message_start` (`message.usage`) y `message_delta` (`usage`).
+- **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
+  - `cache_read_input_tokens` -> `cached_tokens` (permanece `null` si el backend no lo reporta)
+  - `cache_creation_input_tokens` -> `cache_creation_tokens`
+  - `output_tokens` -> `completion_tokens`
+  - Fórmula total de prompt: `prompt_tokens = (input_tokens or 0) + (cache_read_input_tokens or 0) + (cache_creation_input_tokens or 0)` cuando al menos uno de esos tres campos está presente.
+
+---
+
+## Ollama Chat (`/api/chat`)
+
+- **Detección:** path termina en `/api/chat`.
+- **Request payload:**
+  - `system_blocks`: campo opcional `system` y mensajes iniciales consecutivos con `role == "system"`.
+  - `tools`: definiciones tipo OpenAI (`{"type": "function", "function": {...}}`) o planas.
+  - `messages`: mensajes restantes preservando `content`, `tool_calls`, `images` y `tool_name` / `name`.
+- **Response / NDJSON streaming:**
+  - Streaming línea a línea JSON (sin prefijo `data:`).
+  - TTFT útil: primer objeto con `message.content`, `message.tool_calls` o `response` no vacíos.
+- **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
+  - `prompt_eval_count` -> `prompt_tokens`
+  - `eval_count` -> `completion_tokens`
+  - `timings.cache_n` -> `cached_tokens` únicamente si está presente (nunca se inventa `0`).
