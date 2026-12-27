@@ -161,6 +161,9 @@ def analyze_cmd(
     block_size: Annotated[
         int, typer.Option("--block-size", help="KV-cache block size in tokens (16, 32, 64).")
     ] = 16,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Override expected cache TTL in seconds.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Analyze prefix caching efficiency and rank KV-cache invalidation root causes."""
@@ -170,7 +173,12 @@ def analyze_cmd(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
+    analysis = analyze_session(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        ttl_seconds=ttl_seconds,
+    )
     if as_json:
         typer.echo(json.dumps(analysis.to_dict(), indent=2))
         return
@@ -188,8 +196,9 @@ def analyze_cmd(
         f"[bold]Prefix Reuse Rate:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}{est_note}\n"
         f"[bold]Backend Hit Rate:[/bold]  {_fmt_pct(analysis.backend_cache_hit_rate)} "
         f"(cached={cached_val} / prompt={prompt_val})\n"
-        f"[bold]Wasted Prefill:[/bold]    {analysis.wasted_recompute_tokens} tokens "
-        f"({analysis.invalidated_blocks} invalidated blocks @ {analysis.block_size} tok/blk)\n"
+        f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "
+        f"{analysis.total_evicted_tokens} tok (backend) | "
+        f"{analysis.invalidated_blocks} blk @ {analysis.block_size} tok/blk\n"
         f"[bold]TTFT p50 / p95:[/bold]    {_fmt_ms(analysis.ttft_p50_ms)} / "
         f"{_fmt_ms(analysis.ttft_p95_ms)}\n"
         f"[bold]Healed Turns:[/bold]      {analysis.healed_turns}"
@@ -246,7 +255,8 @@ def diff_cmd(
         f"(size={al.block_size}, {est_tag})\n"
         f"[bold]Blocks:[/bold]        reusable={al.reusable_blocks} "
         f"invalidated={al.invalidated_blocks} total={al.total_blocks} "
-        f"wasted={al.wasted_recompute_tokens} tok\n"
+        f"wasted={al.wasted_recompute_tokens} tok (prefix) | "
+        f"evicted={report.evicted_tokens} tok (backend)\n"
         f"[bold]Summary:[/bold]       {report.summary}\n"
         f"[bold]Fix:[/bold]           {report.recommendation}"
     )
@@ -267,6 +277,13 @@ def simulate_cmd(
     block_size: Annotated[
         int, typer.Option("--block-size", help="KV-cache block size in tokens.")
     ] = 16,
+    input_price: Annotated[
+        float | None,
+        typer.Option("--input-price", help="Override input price in USD per 1M tokens."),
+    ] = None,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Override expected cache TTL in seconds.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Run offline What-If simulation of deterministic prefix fixes (no network/API cost)."""
@@ -276,13 +293,32 @@ def simulate_cmd(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    sim = simulate_what_if(turns, session_id=resolved_session, block_size=block_size)
+    sim = simulate_what_if(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        input_price_per_mtok=input_price,
+        ttl_seconds=ttl_seconds,
+    )
     if as_json:
         typer.echo(json.dumps(sim.to_dict(), indent=2))
         return
 
     console = Console()
     est_note = " [yellow](estimated)[/yellow]" if sim.is_estimated else ""
+    cost_line = (
+        f"est. actual=${sim.est_actual_cost_usd:.4f} | "
+        f"wasted=${(sim.est_wasted_cost_usd or 0.0):.4f} | "
+        f"savings=${(sim.est_savings_usd or 0.0):.4f} "
+        f"(as of {sim.pricing_as_of})"
+        if sim.est_actual_cost_usd is not None
+        else "Local inference ($0 API cost — pass --input-price to model cloud cost)"
+    )
+    ttl_line = (
+        f"{sim.ttl_simulation.recommendation} — {sim.ttl_simulation.reason}"
+        if sim.ttl_simulation is not None
+        else "-"
+    )
     header = (
         f"[bold]Baseline Reuse:[/bold]  {_fmt_pct(sim.baseline_prefix_reuse_rate)} "
         f"(wasted={sim.baseline_wasted_tokens} tok, "
@@ -291,7 +327,9 @@ def simulate_cmd(
         f"(wasted={sim.simulated_wasted_tokens} tok, "
         f"{sim.simulated_invalidated_blocks} blk)\n"
         f"[bold]Rescued:[/bold]         [green]{sim.tokens_rescued} tokens / "
-        f"{sim.blocks_rescued} blocks[/green]"
+        f"{sim.blocks_rescued} blocks[/green]\n"
+        f"[bold]Est. Cost:[/bold]       {cost_line}\n"
+        f"[bold]TTL 5m vs 1h:[/bold]    {ttl_line}"
     )
     console.print(Panel(header, title="toknix simulate (What-If)", border_style="green"))
 
@@ -328,6 +366,13 @@ def gate_cmd(
     block_size: Annotated[
         int, typer.Option("--block-size", help="KV-cache block size in tokens.")
     ] = 16,
+    input_price: Annotated[
+        float | None,
+        typer.Option("--input-price", help="Override input price in USD per 1M tokens."),
+    ] = None,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Override expected cache TTL in seconds.")
+    ] = None,
     github_summary: Annotated[
         bool,
         typer.Option(
@@ -347,8 +392,19 @@ def gate_cmd(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
-    simulation = simulate_what_if(turns, session_id=resolved_session, block_size=block_size)
+    analysis = analyze_session(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        ttl_seconds=ttl_seconds,
+    )
+    simulation = simulate_what_if(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        input_price_per_mtok=input_price,
+        ttl_seconds=ttl_seconds,
+    )
     console = Console()
     failures: list[str] = []
 
@@ -422,10 +478,24 @@ def report_cmd(
     block_size: Annotated[
         int, typer.Option("--block-size", help="KV-cache block size in tokens.")
     ] = 16,
+    input_price: Annotated[
+        float | None,
+        typer.Option("--input-price", help="Override input price in USD per 1M tokens."),
+    ] = None,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Override expected cache TTL in seconds.")
+    ] = None,
 ) -> None:
     """Generate a self-contained interactive HTML KV-Block X-Ray report."""
     try:
-        target = write_xray_report(source, output, session_id=session, block_size=block_size)
+        target = write_xray_report(
+            source,
+            output,
+            session_id=session,
+            block_size=block_size,
+            input_price_per_mtok=input_price,
+            ttl_seconds=ttl_seconds,
+        )
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
