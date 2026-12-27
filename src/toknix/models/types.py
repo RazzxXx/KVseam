@@ -36,6 +36,8 @@ class RootCauseCode(StrEnum):
     TOOL_ORDER_DRIFT = "tool_order_drift"
     TOOL_SCHEMA_MUTATION = "tool_schema_mutation"
     HISTORY_PREFIX_SHIFT = "history_prefix_shift"
+    INTERLEAVED_REQUEST_EVICTION = "interleaved_request_eviction"
+    MODEL_UNLOADED_EVICTION = "model_unloaded_eviction"
     SERVER_EVICTION_SUSPECTED = "server_eviction_suspected"
     NONE = "none"
 
@@ -342,11 +344,34 @@ class BlockAlignment:
     total_prefix_tokens: int = 0
     wasted_recompute_tokens: int = 0
     token_count_mode: TokenCountMode = TokenCountMode.ESTIMATED_CHAR_HEURISTIC
+    total_blocks: int = 0
+    reusable_blocks: int = 0
+    invalidated_blocks: int = 0
+    culprit_section: str | None = None
+    is_estimated: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_size": self.block_size,
+            "first_divergent_byte": self.first_divergent_byte,
+            "first_divergent_token": self.first_divergent_token,
+            "first_divergent_block": self.first_divergent_block,
+            "matched_prefix_tokens": self.matched_prefix_tokens,
+            "matched_full_blocks": self.matched_full_blocks,
+            "total_prefix_tokens": self.total_prefix_tokens,
+            "wasted_recompute_tokens": self.wasted_recompute_tokens,
+            "token_count_mode": self.token_count_mode.value,
+            "total_blocks": self.total_blocks,
+            "reusable_blocks": self.reusable_blocks,
+            "invalidated_blocks": self.invalidated_blocks,
+            "culprit_section": self.culprit_section,
+            "is_estimated": self.is_estimated,
+        }
 
 
 @dataclass(frozen=True, slots=True)
 class DivergenceReport:
-    """Forensic divergence report prepared for the deterministic analyzer (Milestone 3)."""
+    """Forensic divergence report produced by the deterministic analyzer."""
 
     turn_id: str
     previous_turn_id: str | None
@@ -355,6 +380,27 @@ class DivergenceReport:
     summary: str
     recommendation: str
     details: tuple[str, ...] = ()
+    seq_num: int = 0
+    compared_to_seq_num: int | None = None
+    culprit_field: str | None = None
+    diff_snippet_before: str | None = None
+    diff_snippet_after: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "turn_id": self.turn_id,
+            "previous_turn_id": self.previous_turn_id,
+            "seq_num": self.seq_num,
+            "compared_to_seq_num": self.compared_to_seq_num,
+            "alignment": self.alignment.to_dict(),
+            "root_causes": [code.value for code in self.root_causes],
+            "summary": self.summary,
+            "recommendation": self.recommendation,
+            "details": list(self.details),
+            "culprit_field": self.culprit_field,
+            "diff_snippet_before": self.diff_snippet_before,
+            "diff_snippet_after": self.diff_snippet_after,
+        }
 
 
 @dataclass(frozen=True, slots=True)
