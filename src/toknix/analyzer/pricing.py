@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from toknix.models import ProviderFormat
+from toknix.models import CacheTelemetry, ProviderFormat
 
 PRICING_AS_OF = "2026-12"
 
@@ -97,4 +97,42 @@ def resolve_pricing(
     return None
 
 
-__all__ = ["ModelPricing", "PRICING_AS_OF", "resolve_pricing"]
+def calculate_turn_input_cost_usd(
+    telemetry: CacheTelemetry,
+    pricing: ModelPricing,
+    *,
+    fallback_prompt_tokens: int = 0,
+) -> float:
+    """Estimate USD input+cache cost for one turn using 5-token Anthropic semantics."""
+    unit = pricing.input_per_mtok_usd / 1_000_000.0
+    read_toks = max(0, telemetry.cached_tokens or 0)
+    c5m = telemetry.cache_creation_5m_tokens
+    c1h = telemetry.cache_creation_1h_tokens
+    if c5m is not None or c1h is not None:
+        w5m = max(0, c5m or 0)
+        w1h = max(0, c1h or 0)
+        total_create = max(telemetry.cache_creation_tokens or 0, w5m + w1h)
+        unsplit_create = max(0, total_create - (w5m + w1h))
+        write_cost = (
+            (w5m + unsplit_create) * unit * pricing.cache_write_5m_multiplier
+            + w1h * unit * pricing.cache_write_1h_multiplier
+        )
+        all_create = w5m + w1h + unsplit_create
+    else:
+        all_create = max(0, telemetry.cache_creation_tokens or 0)
+        write_cost = all_create * unit * pricing.cache_write_5m_multiplier
+
+    prompt_toks = (
+        telemetry.prompt_tokens if telemetry.prompt_tokens is not None else fallback_prompt_tokens
+    )
+    uncached = max(0, prompt_toks - read_toks - all_create)
+    read_cost = read_toks * unit * pricing.cache_read_multiplier
+    return uncached * unit + read_cost + write_cost
+
+
+__all__ = [
+    "ModelPricing",
+    "PRICING_AS_OF",
+    "calculate_turn_input_cost_usd",
+    "resolve_pricing",
+]

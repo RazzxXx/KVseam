@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from toknix.analyzer.diagnostics import analyze_session, strip_volatile_patterns
-from toknix.analyzer.pricing import ModelPricing, resolve_pricing
+from toknix.analyzer.pricing import ModelPricing, calculate_turn_input_cost_usd, resolve_pricing
 from toknix.models import (
     CapturedTurn,
     SystemBlock,
@@ -400,9 +400,27 @@ def simulate_what_if(
         total_prompt = sum(_turn_prompt_tokens(t) for t in ordered)
         cached_base = baseline.reused_prefix_tokens
         cached_sim = combined.reused_prefix_tokens
-        est_actual_cost = round(
-            max(0, total_prompt - cached_base) * unit + cached_base * read_unit, 6
+        has_split_writes = any(
+            t.telemetry.cache_creation_5m_tokens is not None
+            or t.telemetry.cache_creation_1h_tokens is not None
+            for t in ordered
         )
+        if has_split_writes:
+            est_actual_cost = round(
+                sum(
+                    calculate_turn_input_cost_usd(
+                        t.telemetry,
+                        pricing,
+                        fallback_prompt_tokens=_turn_prompt_tokens(t),
+                    )
+                    for t in ordered
+                ),
+                6,
+            )
+        else:
+            est_actual_cost = round(
+                max(0, total_prompt - cached_base) * unit + cached_base * read_unit, 6
+            )
         est_sim_cost = round(max(0, total_prompt - cached_sim) * unit + cached_sim * read_unit, 6)
         wasted_plus_evicted = baseline.wasted_recompute_tokens + baseline.total_evicted_tokens
         est_wasted_cost = round(wasted_plus_evicted * (unit - read_unit), 6)

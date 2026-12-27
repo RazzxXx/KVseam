@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -212,9 +213,18 @@ def _parse_utc_epoch(timestamp_utc: str) -> float | None:
     return dt.timestamp()
 
 
-def _expected_ttl_seconds(turn: CapturedTurn, explicit_ttl: int | None) -> float:
+def _expected_ttl_seconds(turn: CapturedTurn, explicit_ttl: int | None) -> float | None:
     if explicit_ttl is not None:
         return float(explicit_ttl)
+    # Local runtimes have no fixed 5m cloud cache TTL; require explicit --ttl-seconds.
+    if turn.provider in (ProviderFormat.OLLAMA_CHAT, ProviderFormat.UNKNOWN):
+        return None
+    raw_usage = turn.telemetry.raw_usage_json or ""
+    if turn.provider is ProviderFormat.OPENAI_CHAT and '"timings"' in raw_usage:
+        return None
+    ep_low = turn.endpoint.lower()
+    if ep_low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+        return None
     norm = turn.normalized_payload
     if norm is not None:
         opts = dict(norm.runtime_options)
@@ -230,7 +240,7 @@ def _expected_ttl_seconds(turn: CapturedTurn, explicit_ttl: int | None) -> float
             if "cached_content" in opts:
                 return 3600.0
             return 300.0
-    return 300.0
+    return None
 
 
 def _audit_anthropic_breakpoints(
@@ -311,12 +321,120 @@ def _runner_options_recommendation(changed_keys: list[str]) -> str:
         )
     if "cached_content" in changed_keys or "tool_config" in changed_keys:
         return "Keep Gemini cachedContent reference and toolConfig stable across turns."
+    if "speed" in changed_keys:
+        return (
+            "Avoid switching Anthropic speed mode ('fast' vs 'standard') mid-session; "
+            "different speed tiers do not share prompt caches."
+        )
+    if "cache_salt" in changed_keys:
+        return (
+            "Keep vLLM cache_salt constant within a tenant/session so requests stay "
+            "in the same prefix cache namespace."
+        )
+    if "previous_response_id" in changed_keys:
+        return (
+            "Keep Responses API previous_response_id chaining consistent rather than "
+            "resetting or alternating chains mid-session."
+        )
     if "tool_choice" in changed_keys:
         return (
             "Keep tool_choice stable across turns; changing tool_choice can invalidate "
             "tool/system prompt caches."
         )
     return "Keep runner/output options (e.g. response_format) consistent across turns in a session."
+
+
+def _first_json_diff_path(a: Any, b: Any, base_path: str) -> str:
+    if type(a) is not type(b):
+        return base_path
+    if isinstance(a, dict) and isinstance(b, dict):
+        keys_a = list(a.keys())
+        keys_b = list(b.keys())
+        for idx, key in enumerate(keys_a):
+            if idx >= len(keys_b):
+                return f"{base_path}.{key}"
+            if key != keys_b[idx]:
+                return f"{base_path}.{key}"
+            if a[key] != b[key] or (
+                isinstance(a[key], dict)
+                and isinstance(b[key], dict)
+                and list(a[key].keys()) != list(b[key].keys())
+            ):
+                return _first_json_diff_path(a[key], b[key], f"{base_path}.{key}")
+        if len(keys_b) > len(keys_a):
+            return f"{base_path}.{keys_b[len(keys_a)]}"
+        return base_path
+    if isinstance(a, list) and isinstance(b, list):
+        for idx in range(min(len(a), len(b))):
+            if a[idx] != b[idx]:
+                return _first_json_diff_path(a[idx], b[idx], f"{base_path}[{idx}]")
+        if len(a) != len(b):
+            return f"{base_path}[{min(len(a), len(b))}]"
+    return base_path
+
+
+def _compute_divergence_json_path(
+    prev: NormalizedPayload,
+    curr: NormalizedPayload,
+    alignment: BlockAlignment,
+) -> str | None:
+    section = alignment.culprit_section
+    if section == "system":
+        limit = min(len(prev.system_blocks), len(curr.system_blocks))
+        for idx in range(limit):
+            if prev.system_blocks[idx] != curr.system_blocks[idx]:
+                return f"$.system[{idx}]"
+        if len(prev.system_blocks) != len(curr.system_blocks):
+            return f"$.system[{limit}]"
+        return "$.system"
+
+    if section == "tools":
+        schema_key = (
+            "input_schema"
+            if curr.provider is ProviderFormat.ANTHROPIC_MESSAGES
+            else (
+                "parameters"
+                if curr.provider is ProviderFormat.GEMINI_GENERATE
+                else "function.parameters"
+            )
+        )
+        limit = min(len(prev.tools), len(curr.tools))
+        for idx in range(limit):
+            ta = prev.tools[idx]
+            tb = curr.tools[idx]
+            if ta.name != tb.name:
+                return f"$.tools[{idx}].name"
+            if ta.description != tb.description:
+                return f"$.tools[{idx}].description"
+            raw_a = ta.parameters_raw_json or ta.parameters_canonical_json
+            raw_b = tb.parameters_raw_json or tb.parameters_canonical_json
+            if raw_a != raw_b:
+                base = f"$.tools[{idx}].{schema_key}"
+                try:
+                    parsed_a = json.loads(raw_a)
+                    parsed_b = json.loads(raw_b)
+                except json.JSONDecodeError:
+                    return base
+                return _first_json_diff_path(parsed_a, parsed_b, base)
+        if len(prev.tools) != len(curr.tools):
+            return f"$.tools[{limit}]"
+        return "$.tools"
+
+    if section == "messages":
+        limit = min(len(prev.messages), len(curr.messages))
+        for idx in range(limit):
+            ma = prev.messages[idx]
+            mb = curr.messages[idx]
+            if ma.role != mb.role:
+                return f"$.messages[{idx}].role"
+            if ma.content != mb.content:
+                return f"$.messages[{idx}].content"
+            if ma != mb:
+                return f"$.messages[{idx}]"
+        if len(prev.messages) != len(curr.messages):
+            return f"$.messages[{limit}]"
+        return "$.messages"
+    return None
 
 
 def _classify_system_change(
@@ -506,6 +624,46 @@ def diff_turns(
             tel.load_duration_ms is not None and tel.load_duration_ms >= _MODEL_UNLOAD_THRESHOLD_MS
         )
         cache_prompt_disabled = curr_opts.get("cache_prompt") == "false"
+
+        # 1. MODEL_SWITCH (mutually exclusive with SERVER_EVICTION_SUSPECTED)
+        if (
+            turn_a.model
+            and turn_b.model
+            and turn_a.model != turn_b.model
+            and (
+                cache_drop
+                or creation_spike
+                or (cached is not None and cached == 0 and expected_reusable >= block_size)
+            )
+        ):
+            switch_evicted = (
+                max(0, expected_reusable - (cached or 0)) if expected_reusable >= block_size else 0
+            )
+            return DivergenceReport(
+                turn_id=turn_b.turn_id,
+                previous_turn_id=turn_a.turn_id,
+                alignment=alignment,
+                root_causes=(RootCauseCode.MODEL_SWITCH,),
+                summary=(
+                    f"Prefix matched byte-for-byte, but model switched "
+                    f"({turn_a.model} -> {turn_b.model}) and cache dropped."
+                ),
+                recommendation=(
+                    "Keep a single model per conversation/cache lane; KV and prompt caches "
+                    "are isolated per model."
+                ),
+                details=(
+                    f"model: {turn_a.model} -> {turn_b.model}",
+                    f"backend_cached={cached}, expected>={expected_reusable}",
+                ),
+                seq_num=turn_b.seq_num,
+                compared_to_seq_num=turn_a.seq_num,
+                culprit_field="model",
+                evicted_tokens=switch_evicted,
+                json_path="$.model",
+            )
+
+        # 2. RUNNER_OPTIONS_DRIFT
         if (changed_opt_keys and (cache_drop or high_load or cached is None)) or (
             cache_prompt_disabled and (cache_drop or cached is None)
         ):
@@ -531,6 +689,50 @@ def diff_turns(
                 compared_to_seq_num=turn_a.seq_num,
                 culprit_field=opt_keys[0],
                 evicted_tokens=evicted_tok,
+                json_path=f"$.{opt_keys[0]}",
+            )
+
+        # 3. PARALLEL_COLD_RACE (concurrent dispatch before parent's TTFT)
+        ts_a = _parse_utc_epoch(turn_a.timestamp_utc)
+        ts_b = _parse_utc_epoch(turn_b.timestamp_utc)
+        idle_seconds = (ts_b - ts_a) if (ts_a is not None and ts_b is not None) else None
+        if (
+            turn_a.ttft_ms is not None
+            and turn_a.ttft_ms > 0
+            and idle_seconds is not None
+            and 0.0 <= idle_seconds < (turn_a.ttft_ms / 1000.0)
+            and expected_reusable >= block_size
+            and (
+                cache_drop
+                or creation_spike
+                or (cached is not None and cached < expected_reusable * 0.5)
+            )
+        ):
+            race_evicted = max(0, expected_reusable - (cached or 0))
+            return DivergenceReport(
+                turn_id=turn_b.turn_id,
+                previous_turn_id=turn_a.turn_id,
+                alignment=alignment,
+                root_causes=(RootCauseCode.PARALLEL_COLD_RACE,),
+                summary=(
+                    f"Concurrent request dispatched {idle_seconds * 1000:.0f}ms after "
+                    f"turn #{turn_a.seq_num} (before its {turn_a.ttft_ms:.0f}ms TTFT), "
+                    "causing a cold-cache stampede."
+                ),
+                recommendation=(
+                    "Wait for the first response to start streaming before fanning out "
+                    "parallel sub-agent requests sharing the same prefix."
+                ),
+                details=(
+                    f"dispatch_delta_ms={idle_seconds * 1000:.1f}",
+                    f"parent_ttft_ms={turn_a.ttft_ms:.1f}",
+                    f"backend_cached={cached}, expected>={expected_reusable}",
+                ),
+                seq_num=turn_b.seq_num,
+                compared_to_seq_num=turn_a.seq_num,
+                culprit_field="concurrency.ttft_overlap",
+                evicted_tokens=race_evicted,
+                json_path=None,
             )
 
         if (
@@ -539,6 +741,7 @@ def diff_turns(
             and anthropic_opt_in_ok
             and (cache_drop or creation_spike)
         ):
+            # 4. MODEL_UNLOADED_EVICTION
             if high_load:
                 assert tel.load_duration_ms is not None
                 return DivergenceReport(
@@ -563,13 +766,16 @@ def diff_turns(
                     compared_to_seq_num=turn_a.seq_num,
                     culprit_field="runtime.keep_alive",
                     evicted_tokens=evicted_tok,
+                    json_path="$.keep_alive",
                 )
 
-            ts_a = _parse_utc_epoch(turn_a.timestamp_utc)
-            ts_b = _parse_utc_epoch(turn_b.timestamp_utc)
-            idle_seconds = (ts_b - ts_a) if (ts_a is not None and ts_b is not None) else None
+            # 5. CACHE_TTL_EXPIRED (cloud TTL or explicit --ttl-seconds only)
             expected_ttl = _expected_ttl_seconds(turn_b, ttl_seconds)
-            if idle_seconds is not None and idle_seconds > expected_ttl:
+            if (
+                expected_ttl is not None
+                and idle_seconds is not None
+                and idle_seconds > expected_ttl
+            ):
                 return DivergenceReport(
                     turn_id=turn_b.turn_id,
                     previous_turn_id=turn_a.turn_id,
@@ -594,6 +800,7 @@ def diff_turns(
                     evicted_tokens=evicted_tok,
                 )
 
+            # 6. SERVER_EVICTION_SUSPECTED
             if cached is not None:
                 return DivergenceReport(
                     turn_id=turn_b.turn_id,
@@ -745,6 +952,7 @@ def diff_turns(
         diff_before = _excerpt_around(prev.raw_prefix_bytes, alignment.first_divergent_byte)
         diff_after = _excerpt_around(curr.raw_prefix_bytes, alignment.first_divergent_byte)
 
+    json_path = _compute_divergence_json_path(prev, curr, alignment)
     return DivergenceReport(
         turn_id=turn_b.turn_id,
         previous_turn_id=turn_a.turn_id,
@@ -758,6 +966,7 @@ def diff_turns(
         culprit_field=culprit_field,
         diff_snippet_before=diff_before,
         diff_snippet_after=diff_after,
+        json_path=json_path,
     )
 
 
@@ -861,6 +1070,8 @@ def analyze_session(
         RootCauseCode.CACHE_TTL_EXPIRED,
         RootCauseCode.MODEL_UNLOADED_EVICTION,
         RootCauseCode.RUNNER_OPTIONS_DRIFT,
+        RootCauseCode.MODEL_SWITCH,
+        RootCauseCode.PARALLEL_COLD_RACE,
     }
     for r_idx, report in enumerate(reports):
         turn_idx = r_idx + 1
