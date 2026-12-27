@@ -186,4 +186,4 @@ Deterministic exit codes: `0` (pass), `1` (threshold violation or cache break), 
 
 ## License
 
-MIT — Copyright (c) 2026 Jesus Razzeth Velazquez Moreno
+MIT — Copyright (c) 2026 RazzxXx
