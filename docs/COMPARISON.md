@@ -1,10 +1,10 @@
-# How Toknix Compares
+# How KVSeam Compares
 
-Different tools in the LLM prompt-caching ecosystem solve different slices of the problem. This page offers an honest, technical comparison so you can pick the right tool — including when **not** to use Toknix.
+Different tools in the LLM prompt-caching ecosystem solve different slices of the problem. This page offers an honest, technical comparison so you can pick the right tool — including when **not** to use KVSeam.
 
 ## Feature Overview
 
-| Capability | Toknix (`v1.0.0`) | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `cachebreak` | Native `/usage` |
+| Capability | KVSeam (`v1.0.0`) | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `cachebreak` | Native `/usage` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Offline replay & diff (`SQLite` / `JSONL`) | Yes | Yes | Partial | No | Yes | No |
 | Transparent local HTTP/SSE proxy (fail-open) | Yes | No | Yes | Yes (Claude-specific) | No | No |
@@ -26,11 +26,11 @@ Different tools in the LLM prompt-caching ecosystem solve different slices of th
 - **`cachebreak`:** Handy minimal detector if you only want a lightweight check for cache break events in traces.
 - **Native `/usage` (inside Claude Code or provider consoles):** Zero setup and always accurate for quick session-level totals.
 
-## When NOT to use Toknix
+## When NOT to use KVSeam
 
 - **When `/usage` is enough:** If you only want to glance at how many tokens a single session spent and do not need block-level root causes, diffing, or CI enforcement, native `/usage` is simpler.
-- **When you need Claude Code binary-specific TLS/OAuth mitigation:** Toknix is a transparent, provider-agnostic HTTP/SSE debugging proxy and read-only JSONL auditor (`toknix audit-claude`). It deliberately does not patch vendor binaries or bypass client TLS/OAuth pinning.
-- **When you need a hosted multi-tenant SaaS observability platform:** Toknix is local-first (`127.0.0.1`, one SQLite WAL file, zero outbound telemetry). If you need distributed team dashboards, OpenTelemetry collectors, or long-term cloud retention, pair it with an APM/OTel stack.
-- **When you want silent prompt rewriting by default:** Toknix defaults to strict passthrough (`--heal` and `--heal-volatile-system` are strictly opt-in).
+- **When you need Claude Code binary-specific TLS/OAuth mitigation:** KVSeam is a transparent, provider-agnostic HTTP/SSE debugging proxy and read-only JSONL auditor (`kvseam audit-claude`). It deliberately does not patch vendor binaries or bypass client TLS/OAuth pinning.
+- **When you need a hosted multi-tenant SaaS observability platform:** KVSeam is local-first (`127.0.0.1`, one SQLite WAL file, zero outbound telemetry). If you need distributed team dashboards, OpenTelemetry collectors, or long-term cloud retention, pair it with an APM/OTel stack.
+- **When you want silent prompt rewriting by default:** KVSeam defaults to strict passthrough (`--heal` and `--heal-volatile-system` are strictly opt-in).
 
 See [`README.md`](../README.md) for quickstart commands and [`SECURITY.md`](../SECURITY.md) for the threat model.

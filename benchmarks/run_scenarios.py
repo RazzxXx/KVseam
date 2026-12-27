@@ -12,11 +12,11 @@ from typing import Any
 
 import httpx
 
-from toknix import __version__
-from toknix.analyzer import analyze_session, simulate_what_if
-from toknix.proxy import BackgroundProxyServer, ProxyConfig
-from toknix.report import render_xray_html
-from toknix.store import SessionStore
+from kvseam import __version__
+from kvseam.analyzer import analyze_session, simulate_what_if
+from kvseam.proxy import BackgroundProxyServer, ProxyConfig
+from kvseam.report import render_xray_html
+from kvseam.store import SessionStore
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -270,7 +270,7 @@ def _run_against_upstream(
     html_path.write_text(render_xray_html(demo_analysis, demo_sim, demo_turns), encoding="utf-8")
 
     return {
-        "toknix_version": __version__,
+        "kvseam_version": __version__,
         "python_version": sys.version,
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -297,13 +297,13 @@ def _resolve_provider(mode: str, upstream_url: str, provider: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run reproducible Toknix KV-cache scenarios.")
+    parser = argparse.ArgumentParser(description="Run reproducible KVSeam KV-cache scenarios.")
     parser.add_argument("--mode", choices=["mock", "upstream"], default="mock")
     parser.add_argument("--upstream", default="http://127.0.0.1:11434")
     parser.add_argument("--model", default="llama3.1:8b")
     parser.add_argument("--provider", choices=["auto", "ollama", "openai"], default="auto")
     parser.add_argument("--block-size", type=int, default=16)
-    parser.add_argument("--output-dir", type=Path, default=Path("/tmp/toknix_bench"))
+    parser.add_argument("--output-dir", type=Path, default=Path("/tmp/kvseam_bench"))
     args = parser.parse_args(argv)
 
     output_dir: Path = args.output_dir

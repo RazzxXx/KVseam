@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from toknix.analyzer import simulate_what_if
-from toknix.models import (
+from kvseam.analyzer import simulate_what_if
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,

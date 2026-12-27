@@ -1,4 +1,4 @@
-"""Tests for Hito 12: toknix demo, smart CI gate, and surgical healer extensions."""
+"""Tests for Hito 12: kvseam demo, smart CI gate, and surgical healer extensions."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-import toknix.cli.main as cli_main
-from toknix.models import (
+import kvseam.cli.main as cli_main
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
@@ -18,8 +18,8 @@ from toknix.models import (
     TokenCountMode,
     parse_request_payload,
 )
-from toknix.proxy import heal_request_body
-from toknix.store import SessionStore
+from kvseam.proxy import heal_request_body
+from kvseam.store import SessionStore
 
 runner = CliRunner()
 

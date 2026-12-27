@@ -1,6 +1,6 @@
 # Architecture
 
-`toknix` usa un layout `src/` con una jerarquía acíclica estricta de capas.
+`kvseam` usa un layout `src/` con una jerarquía acíclica estricta de capas.
 
 ## Grafo de Capas Permitido
 
@@ -32,6 +32,6 @@ flowchart TD
 
 ## Aplicación Automática
 
-`tools/check_arch.py` analiza el AST de `src/toknix/**/*.py` y falla con exit code `1` si detecta:
+`tools/check_arch.py` analiza el AST de `src/kvseam/**/*.py` y falla con exit code `1` si detecta:
 - Cualquier ciclo de importación entre módulos internos.
 - Cualquier import que viole la tabla de capas anterior.

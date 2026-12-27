@@ -6,13 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from toknix.analyzer import (
+from kvseam.analyzer import (
     calculate_turn_input_cost_usd,
     diff_turns,
     resolve_pricing,
     simulate_what_if,
 )
-from toknix.models import (
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
@@ -23,7 +23,7 @@ from toknix.models import (
     parse_request_payload,
     redact_normalized_payload,
 )
-from toknix.store import SCHEMA_VERSION, SessionStore
+from kvseam.store import SCHEMA_VERSION, SessionStore
 
 
 def _make_turn(

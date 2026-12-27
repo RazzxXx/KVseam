@@ -1,4 +1,4 @@
-"""Tests for offline Claude Code JSONL transcript auditor (``toknix audit-claude``)."""
+"""Tests for offline Claude Code JSONL transcript auditor (``kvseam audit-claude``)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from toknix.analyzer import audit_claude_transcripts, discover_claude_transcripts
-from toknix.cli.main import app as cli_app
+from kvseam.analyzer import audit_claude_transcripts, discover_claude_transcripts
+from kvseam.cli.main import app as cli_app
 
 runner = CliRunner()
 

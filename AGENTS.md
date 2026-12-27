@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guía operativa mínima para agentes que trabajen en `toknix`.
+Guía operativa mínima para agentes que trabajen en `kvseam`.
 
 ## Boot Sequence
 

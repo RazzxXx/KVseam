@@ -5,7 +5,7 @@
 Solo se aceptan benchmarks **reproducibles** que registren:
 
 - Hardware exacto (chip/CPU, RAM, OS y versión).
-- Versiones exactas de Python, `toknix` y runtime evaluado (`ollama`, `llama-server`, vLLM, etc.).
+- Versiones exactas de Python, `kvseam` y runtime evaluado (`ollama`, `llama-server`, vLLM, etc.).
 - Comando exacto y seed / fixtures usados para reproducir la corrida.
 - Distinción explícita entre métricas **exactas** (tokenizer conocido) y **estimadas**.
 
@@ -22,7 +22,7 @@ Nunca se publican cifras inventadas, extrapoladas ni no reproducibles.
 ## Reproducción sin GPU (mock determinista)
 
 ```bash
-python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/toknix_demo
+python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
 ```
 
 Genera `scenarios.sqlite`, `results.json` (con metadatos de entorno, comando exacto y provenance) y `xray.html`.
@@ -35,7 +35,7 @@ python benchmarks/run_scenarios.py \
   --upstream http://127.0.0.1:11434 \
   --model llama3.1:8b \
   --provider ollama \
-  --output-dir /tmp/toknix_ollama_bench
+  --output-dir /tmp/kvseam_ollama_bench
 ```
 
 Para `llama-server` o `vLLM` (API compatible OpenAI):
@@ -46,5 +46,5 @@ python benchmarks/run_scenarios.py \
   --upstream http://127.0.0.1:8080 \
   --model <tu-modelo> \
   --provider openai \
-  --output-dir /tmp/toknix_vllm_bench
+  --output-dir /tmp/kvseam_vllm_bench
 ```

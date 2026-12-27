@@ -8,15 +8,15 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from toknix.cli.main import app as cli_app
-from toknix.models import (
+from kvseam.cli.main import app as cli_app
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
     TokenCountMode,
     parse_request_payload,
 )
-from toknix.store import SessionStore
+from kvseam.store import SessionStore
 
 runner = CliRunner()
 
@@ -163,7 +163,7 @@ def test_cli_gate_github_summary_and_markdown_out(
     assert summary_file.exists()
     assert md_out.exists()
     summary_md = summary_file.read_text(encoding="utf-8")
-    assert "## Toknix KV-Cache Gate: FAIL" in summary_md
+    assert "## KVSeam KV-Cache Gate: FAIL" in summary_md
     assert "What-If Rescued" in summary_md
     assert "volatile_system_field" in summary_md
 

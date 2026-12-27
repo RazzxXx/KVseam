@@ -6,14 +6,14 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from toknix.models import (
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
     TokenCountMode,
     parse_request_payload,
 )
-from toknix.store import SCHEMA_VERSION, SessionStore, load_jsonl
+from kvseam.store import SCHEMA_VERSION, SessionStore, load_jsonl
 
 
 def _make_turn(
@@ -58,7 +58,7 @@ def _make_turn(
 
 
 def test_store_wal_mode_schema_and_indices(tmp_path: Path) -> None:
-    db_file = tmp_path / "nested" / "toknix.sqlite"
+    db_file = tmp_path / "nested" / "kvseam.sqlite"
     with SessionStore(db_file) as store:
         assert db_file.exists()
         assert store.get_journal_mode() == "wal"

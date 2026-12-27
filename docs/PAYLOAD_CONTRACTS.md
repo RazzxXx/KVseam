@@ -1,6 +1,6 @@
 # Payload Contracts
 
-Contratos exactos de request, response y streaming SSE/NDJSON soportados por `toknix`.
+Contratos exactos de request, response y streaming SSE/NDJSON soportados por `kvseam`.
 
 ## Formato Canónico de Prefijo (`raw_prefix_bytes`)
 

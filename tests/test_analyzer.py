@@ -7,13 +7,13 @@ from typing import Any
 
 import pytest
 
-from toknix.analyzer import (
+from kvseam.analyzer import (
     analyze_session,
     compute_block_alignment,
     diff_turns,
     strip_volatile_patterns,
 )
-from toknix.models import (
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,

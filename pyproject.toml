@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "toknix"
+name = "kvseam"
 version = "1.0.0"
 description = "Local-first, zero-Docker debugger for KV-cache / prefix caching and tool-schema drift."
 readme = "README.md"
@@ -59,16 +59,16 @@ dev = [
 ]
 
 [project.scripts]
-toknix = "toknix.cli.main:app"
+kvseam = "kvseam.cli.main:app"
 
 [project.urls]
-Homepage = "https://github.com/RazzxXx/toknix"
-Repository = "https://github.com/RazzxXx/toknix"
-Demo = "https://razzxxx.github.io/toknix/"
-Issues = "https://github.com/RazzxXx/toknix/issues"
+Homepage = "https://github.com/RazzxXx/kvseam"
+Repository = "https://github.com/RazzxXx/kvseam"
+Demo = "https://razzxxx.github.io/kvseam/"
+Issues = "https://github.com/RazzxXx/kvseam/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/toknix"]
+packages = ["src/kvseam"]
 
 [tool.ruff]
 line-length = 100

@@ -1,4 +1,4 @@
-"""Tests for ``--redact`` raw-byte privacy, Rich live dashboard, and ``toknix watch``."""
+"""Tests for ``--redact`` raw-byte privacy, Rich live dashboard, and ``kvseam watch``."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ from mock_upstream import create_mock_upstream
 from rich.console import Console
 from typer.testing import CliRunner
 
-import toknix.cli.main as cli_main
-import toknix.proxy.app as proxy_app_mod
-from toknix.analyzer import analyze_session, diff_turns, simulate_what_if
-from toknix.models import (
+import kvseam.cli.main as cli_main
+import kvseam.proxy.app as proxy_app_mod
+from kvseam.analyzer import analyze_session, diff_turns, simulate_what_if
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
@@ -26,9 +26,9 @@ from toknix.models import (
     parse_request_payload,
     redact_normalized_payload,
 )
-from toknix.proxy import ProxyConfig, create_proxy_app
-from toknix.report import render_live_dashboard, write_xray_report
-from toknix.store import SessionStore, load_jsonl
+from kvseam.proxy import ProxyConfig, create_proxy_app
+from kvseam.report import render_live_dashboard, write_xray_report
+from kvseam.store import SessionStore, load_jsonl
 
 runner = CliRunner()
 
@@ -122,7 +122,7 @@ async def test_proxy_redact_strips_plaintext_from_disk_and_keeps_forensics(
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=proxy_app),
-        base_url="http://toknix-proxy",
+        base_url="http://kvseam-proxy",
     ) as client:
         for payload in reqs:
             resp = await client.post(
@@ -248,7 +248,7 @@ async def test_proxy_redact_fails_closed_on_redaction_error(
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=proxy_app),
-        base_url="http://toknix-proxy",
+        base_url="http://kvseam-proxy",
     ) as client:
         resp = await client.post(
             "/v1/chat/completions",
@@ -333,7 +333,7 @@ def test_render_live_dashboard_empty_and_populated() -> None:
         )
     )
     empty_out = console_empty.export_text()
-    assert "toknix live dashboard" in empty_out
+    assert "kvseam live dashboard" in empty_out
     assert "waiting for traffic..." in empty_out
     assert "HEAL" in empty_out
     assert "REDACT" in empty_out
@@ -456,7 +456,7 @@ def test_cli_watch_once_and_non_tty_live_fallback(
 
     res_watch = runner.invoke(cli_main.app, ["watch", str(db_path), "--once"])
     assert res_watch.exit_code == 0
-    assert "toknix live dashboard" in res_watch.output
+    assert "kvseam live dashboard" in res_watch.output
     assert "Live KPIs" in res_watch.output
     assert "volatile_system_field" in res_watch.output
 
@@ -470,7 +470,7 @@ def test_cli_watch_once_and_non_tty_live_fallback(
     assert wrap_help.exit_code == 0
     assert "--redact" in wrap_help.output
 
-    # Verify non-TTY fallback on `toknix proxy --live`
+    # Verify non-TTY fallback on `kvseam proxy --live`
     ran_server = False
 
     def _fake_uvicorn_run(*_args: Any, **_kwargs: Any) -> None:

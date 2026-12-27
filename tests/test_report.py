@@ -8,17 +8,17 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from toknix.analyzer import analyze_session, simulate_what_if
-from toknix.cli.main import app as cli_app
-from toknix.models import (
+from kvseam.analyzer import analyze_session, simulate_what_if
+from kvseam.cli.main import app as cli_app
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
     TokenCountMode,
     parse_request_payload,
 )
-from toknix.report import render_xray_html
-from toknix.store import SessionStore
+from kvseam.report import render_xray_html
+from kvseam.store import SessionStore
 
 runner = CliRunner()
 
@@ -96,7 +96,7 @@ def test_html_report_self_contained_xss_safe_and_complete() -> None:
 
     # XSS safety: raw script tags must be escaped inside the embedded JSON
     match = re.search(
-        r'<script id="toknix-data" type="application/json">(.*?)</script>',
+        r'<script id="kvseam-data" type="application/json">(.*?)</script>',
         html,
         flags=re.DOTALL,
     )

@@ -9,9 +9,9 @@ import httpx
 import pytest
 from mock_upstream import create_mock_upstream
 
-from toknix.proxy import ProxyConfig, create_proxy_app, heal_request_body
-from toknix.proxy import app as proxy_app_mod
-from toknix.store import SessionStore
+from kvseam.proxy import ProxyConfig, create_proxy_app, heal_request_body
+from kvseam.proxy import app as proxy_app_mod
+from kvseam.store import SessionStore
 
 
 def test_heal_sorts_tools_canonicalizes_schemas_and_preserves_special_fields() -> None:

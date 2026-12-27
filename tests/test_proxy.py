@@ -19,17 +19,17 @@ from rich.console import Console
 from starlette.applications import Starlette
 from typer.testing import CliRunner
 
-from toknix.cli.main import app as cli_app
-from toknix.cli.main import render_proxy_banner, render_turn_summary
-from toknix.models import (
+from kvseam.cli.main import app as cli_app
+from kvseam.cli.main import render_proxy_banner, render_turn_summary
+from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
     ProviderFormat,
     TokenCountMode,
 )
-from toknix.proxy import ProxyConfig, create_proxy_app
-from toknix.proxy import app as proxy_app_mod
-from toknix.store import SessionStore
+from kvseam.proxy import ProxyConfig, create_proxy_app
+from kvseam.proxy import app as proxy_app_mod
+from kvseam.store import SessionStore
 
 
 def _words(prefix: str, count: int) -> str:

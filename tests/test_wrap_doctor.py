@@ -1,4 +1,4 @@
-"""E2E tests for toknix wrap and toknix doctor against the mock KV-cache upstream."""
+"""E2E tests for kvseam wrap and kvseam doctor against the mock KV-cache upstream."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from typer.testing import CliRunner
 
-from toknix.cli.main import app as cli_app
-from toknix.proxy import arun_doctor_probe
-from toknix.store import SessionStore
+from kvseam.cli.main import app as cli_app
+from kvseam.proxy import arun_doctor_probe
+from kvseam.store import SessionStore
 
 runner = CliRunner()
 
@@ -96,7 +96,7 @@ def test_cli_wrap_injects_env_captures_ollama_and_propagates_exit_code(tmp_path:
             ],
         )
         assert res_ok.exit_code == 0, res_ok.output
-        assert "toknix report" in res_ok.output
+        assert "kvseam report" in res_ok.output
 
         res_fail = runner.invoke(
             cli_app,

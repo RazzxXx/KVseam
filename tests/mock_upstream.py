@@ -15,7 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from toknix.models import NormalizedPayload, parse_request_payload, sha256_hex
+from kvseam.models import NormalizedPayload, parse_request_payload, sha256_hex
 
 _TOKEN_RE = re.compile(r"\S+")
 

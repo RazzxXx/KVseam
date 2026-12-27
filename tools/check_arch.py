@@ -1,4 +1,4 @@
-"""AST architecture guard for Toknix: enforces acyclic layered imports."""
+"""AST architecture guard for KVSeam: enforces acyclic layered imports."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import ast
 import sys
 from pathlib import Path
 
-SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "toknix"
+SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "kvseam"
 
 ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
     "models": set(),
@@ -23,7 +23,7 @@ def module_name_for(path: Path) -> str:
     parts = list(rel.parts)
     if parts[-1] == "__init__":
         parts = parts[:-1]
-    return ".".join(["toknix", *parts]) if parts else "toknix"
+    return ".".join(["kvseam", *parts]) if parts else "kvseam"
 
 
 def layer_for(module: str) -> str | None:
@@ -42,7 +42,7 @@ def resolve_internal_imports(path: Path, module: str) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "toknix" or alias.name.startswith("toknix."):
+                if alias.name == "kvseam" or alias.name.startswith("kvseam."):
                     deps.add(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
@@ -52,7 +52,7 @@ def resolve_internal_imports(path: Path, module: str) -> set[str]:
                 )
             else:
                 target = node.module or ""
-            if target == "toknix" or target.startswith("toknix."):
+            if target == "kvseam" or target.startswith("kvseam."):
                 deps.add(target)
                 for alias in node.names:
                     candidate = f"{target}.{alias.name}"

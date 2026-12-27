@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from toknix.models import (
+from kvseam.models import (
     BlockAlignment,
     CacheTelemetry,
     CapturedTurn,
@@ -25,7 +25,7 @@ from toknix.models import (
     is_tiktoken_exact_model,
     parse_request_payload,
 )
-from toknix.models import tokenizer as tokenizer_mod
+from kvseam.models import tokenizer as tokenizer_mod
 
 
 def test_parse_openai_chat_request_and_prefix_invariant() -> None:
