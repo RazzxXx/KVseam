@@ -43,6 +43,14 @@ In shared or multi-tenant inference servers (such as `llama.cpp` / `llama-server
 - Do **not** share a single KV-cache slot across untrusted tenants.
 - Pin explicit per-tenant or per-session slots (`id_slot`) or disable cross-tenant prefix sharing on shared deployments.
 
+## vLLM `cache_salt` Validation & Sanitization
+
+When running behind **vLLM** with prefix-cache isolation via `cache_salt`:
+
+- Treat `cache_salt` as a security-sensitive namespace identifier — reject untrusted, empty, malformed, or excessively long salt values at your API gateway before forwarding to vLLM.
+- Generate salts server-side per tenant/session (never let end users freely supply another tenant's `cache_salt`).
+- Under Toknix `--redact` mode, `cache_salt` (along with `prompt_cache_key`, `cached_content`, and `previous_response_id`) is stored solely as a short SHA-256 digest (`sha256:<16hex>`), never in plaintext.
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability (such as secret leakage into SQLite/JSONL, bypass of `--redact`, unsafe HTML escaping in `toknix report`, or proxy header handling issues):

@@ -1,6 +1,6 @@
-# ROADMAP — MVP & v0.5.0
+# ROADMAP — MVP & v1.0.0
 
-Diez hitos completados para llevar `toknix` de arena a release `v0.5.0`.
+Doce hitos completados para llevar `toknix` de arena a release `v1.0.0`.
 
 ## Hito 1 — Modelos + SQLite Store
 - [x] Definir modelos de dominio en `src/toknix/models/` usando `stdlib` (`dataclasses`).
@@ -58,5 +58,16 @@ Diez hitos completados para llevar `toknix` de arena a release `v0.5.0`.
 
 ## Hito 10 — Empaque Nivel Referente (`v0.5.0`)
 - [x] Metadata completa para PyPI en `pyproject.toml` y workflow seguro de 2 jobs en `.github/workflows/publish.yml` (Trusted Publishing).
-- [x] Demo insignia sintética de 7 turnos en `docs/demo/index.html` (0 URLs externas, < 35 KiB, `evicted_tokens`, `cache_ttl_expired`, TTL 5m vs 1h).
-- [x] `README.md` y `ROADMAP.md` actualizados y versión `0.5.0` verificada con `./tools/gate.sh` y `uv build --no-sources`.
+- [x] Demo insignia sintética en `docs/demo/index.html` y documentación bilingüe (`README.md`, `README.es.md`, `docs/INSTALL.md`).
+- [x] Versión `0.5.0` verificada con `./tools/gate.sh` y `uv build --no-sources`.
+
+## Hito 11 — Motor Forense v1.0 y `toknix audit-claude` (`v1.0.0`)
+- [x] `MODEL_SWITCH`, `PARALLEL_COLD_RACE`, `json_path`, telemetría de 5 tipos de token de Anthropic (`ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`), `speed`, `cache_salt`, `previous_response_id` y migración SQLite `SCHEMA_VERSION = 6`.
+- [x] Blindaje local vs. cloud TTL (sin falsos `CACHE_TTL_EXPIRED` en Ollama local sin `--ttl-seconds`) y precios exactos para escrituras `5m` (`1.25x`) vs `1h` (`2.0x`).
+- [x] Auditor offline de solo lectura `toknix audit-claude` (`src/toknix/analyzer/claude_audit.py`) con escaneo recursivo, deduplicación por `requestId`/`message.id`, separación `isSidechain` y desglose de 5 tipos de token.
+
+## Hito 12 — Fricción Cero (`toknix demo`), CI Gate Pro, Healer Quirúrgico y `v1.0.0`
+- [x] Generador reutilizable `src/toknix/report/demo.py`, comando `toknix demo` y demo insignia de 8 turnos en `docs/demo/index.html`.
+- [x] `toknix gate` con `--fail-on-break`, `--ignore-compaction` y códigos de salida deterministas (`0`, `1`, `2`).
+- [x] Extensiones quirúrgicas opt-in `--heal-volatile-system` y `--pin-cache-key` en `healer.py`.
+- [x] `docs/COMPARISON.md`, actualización de `SECURITY.md`, `README.md`, `README.es.md` y bump a `1.0.0` con `./tools/gate.sh` y `uv build --no-sources` en verde.
