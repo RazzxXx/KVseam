@@ -332,6 +332,7 @@ class CapturedTurn:
     proxy_error: str | None = None
     healed: bool = False
     heal_actions: tuple[str, ...] = ()
+    redacted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         norm_dict = None if self.normalized_payload is None else self.normalized_payload.to_dict()
@@ -353,6 +354,7 @@ class CapturedTurn:
             "proxy_error": self.proxy_error,
             "healed": self.healed,
             "heal_actions": list(self.heal_actions),
+            "redacted": self.redacted,
         }
 
     @classmethod
@@ -390,6 +392,7 @@ class CapturedTurn:
             proxy_error=None if proxy_error is None else str(proxy_error),
             healed=bool(data.get("healed", False)),
             heal_actions=heal_actions,
+            redacted=bool(data.get("redacted", False)),
         )
 
 

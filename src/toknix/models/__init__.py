@@ -7,6 +7,11 @@ from toknix.models.parsers import (
     extract_response_telemetry,
     parse_request_payload,
 )
+from toknix.models.redaction import (
+    redact_normalized_payload,
+    redact_raw_request_json,
+    strip_volatile_patterns,
+)
 from toknix.models.tokenizer import (
     TokenCountResult,
     count_tokens,
@@ -58,6 +63,9 @@ __all__ = [
     "extract_response_telemetry",
     "is_tiktoken_exact_model",
     "parse_request_payload",
+    "redact_normalized_payload",
+    "redact_raw_request_json",
     "sha256_hex",
+    "strip_volatile_patterns",
     "wire_json",
 ]
