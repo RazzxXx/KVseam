@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -33,7 +34,12 @@ from toknix.proxy import (
     run_doctor_probe,
     run_wrapped_command,
 )
-from toknix.report import render_gate_markdown, render_live_dashboard, write_xray_report
+from toknix.report import (
+    generate_demo_report,
+    render_gate_markdown,
+    render_live_dashboard,
+    write_xray_report,
+)
 from toknix.store import SessionStore
 
 app = typer.Typer(
@@ -66,7 +72,14 @@ def main(
 def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
     """Render a concise startup banner showing proxy endpoints and usage hints."""
     local_base = f"http://{config.host}:{config.port}"
-    heal_line = "[green]enabled[/green]" if config.heal else "disabled"
+    heal_parts: list[str] = []
+    if config.heal:
+        heal_parts.append("enabled")
+    if config.heal_volatile_system:
+        heal_parts.append("volatile-system")
+    if config.pin_cache_key:
+        heal_parts.append("pin-cache-key")
+    heal_line = f"[green]{', '.join(heal_parts)}[/green]" if heal_parts else "disabled"
     redact_line = "[yellow]enabled[/yellow]" if config.redact else "disabled"
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
@@ -133,6 +146,20 @@ def proxy_cmd(
             ),
         ),
     ] = False,
+    heal_volatile_system: Annotated[
+        bool,
+        typer.Option(
+            "--heal-volatile-system",
+            help="Opt-in surgical healer: stabilize volatile header lines inside system prompts.",
+        ),
+    ] = False,
+    pin_cache_key: Annotated[
+        str | None,
+        typer.Option(
+            "--pin-cache-key",
+            help="Opt-in surgical healer: pin prompt_cache_key on OpenAI Chat/Responses.",
+        ),
+    ] = None,
     redact: Annotated[
         bool,
         typer.Option(
@@ -166,7 +193,7 @@ def proxy_cmd(
                     snapshot,
                     session_id=session_id,
                     target_label=f"{upstream} -> {db}",
-                    heal=heal,
+                    heal=heal or heal_volatile_system or bool(pin_cache_key),
                     redact=redact,
                 ),
                 refresh=True,
@@ -183,6 +210,8 @@ def proxy_cmd(
         on_turn_captured=_on_turn,
         heal=heal,
         redact=redact,
+        heal_volatile_system=heal_volatile_system,
+        pin_cache_key=pin_cache_key,
     )
     proxy_app = create_proxy_app(config)
     if use_live:
@@ -442,8 +471,22 @@ def gate_cmd(
         Path | None,
         typer.Option("--markdown-out", help="Write the Markdown gate summary to a local file."),
     ] = None,
+    fail_on_break: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-break",
+            help="Fail (exit 1) if any non-ignored KV-cache root cause is detected.",
+        ),
+    ] = False,
+    ignore_compaction: Annotated[
+        bool,
+        typer.Option(
+            "--ignore-compaction",
+            help="Ignore history_prefix_shift when evaluating --fail-on-break.",
+        ),
+    ] = False,
 ) -> None:
-    """Enforce deterministic CI thresholds on KV-cache prefix reuse and tool drift."""
+    """Enforce deterministic CI thresholds (exit 0=pass, 1=fail, 2=insufficient data)."""
     try:
         resolved_session, turns = load_session_turns(source, session_id=session)
     except (FileNotFoundError, ValueError) as exc:
@@ -456,6 +499,13 @@ def gate_cmd(
         block_size=block_size,
         ttl_seconds=ttl_seconds,
     )
+    if len(turns) < 2 or analysis.analyzed_pairs == 0 or analysis.prefix_reuse_rate is None:
+        typer.echo(
+            "Insufficient data: need at least 2 comparable turns to evaluate KV-cache gate.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     simulation = simulate_what_if(
         turns,
         session_id=resolved_session,
@@ -466,7 +516,7 @@ def gate_cmd(
     console = Console()
     failures: list[str] = []
 
-    if analysis.prefix_reuse_rate is not None and analysis.prefix_reuse_rate < min_prefix_reuse:
+    if analysis.prefix_reuse_rate < min_prefix_reuse:
         failures.append(
             f"prefix_reuse_rate {_fmt_pct(analysis.prefix_reuse_rate)} < "
             f"threshold {_fmt_pct(min_prefix_reuse)}"
@@ -478,6 +528,16 @@ def gate_cmd(
     ]
     if max_tool_drift is not None and len(tool_drift_turns) > max_tool_drift:
         failures.append(f"tool_drift_events {len(tool_drift_turns)} > threshold {max_tool_drift}")
+
+    if fail_on_break:
+        ignored = {RootCauseCode.NONE}
+        if ignore_compaction:
+            ignored.add(RootCauseCode.HISTORY_PREFIX_SHIFT)
+        breaking = [
+            rep for rep in analysis.turn_reports if any(c not in ignored for c in rep.root_causes)
+        ]
+        if breaking:
+            failures.append(f"cache_breaks {len(breaking)} turn(s) flagged with --fail-on-break")
 
     passed = not failures
     if github_summary or markdown_out is not None:
@@ -591,6 +651,20 @@ def wrap_cmd(
             ),
         ),
     ] = False,
+    heal_volatile_system: Annotated[
+        bool,
+        typer.Option(
+            "--heal-volatile-system",
+            help="Opt-in surgical healer: stabilize volatile header lines inside system prompts.",
+        ),
+    ] = False,
+    pin_cache_key: Annotated[
+        str | None,
+        typer.Option(
+            "--pin-cache-key",
+            help="Opt-in surgical healer: pin prompt_cache_key on OpenAI Chat/Responses.",
+        ),
+    ] = None,
     redact: Annotated[
         bool,
         typer.Option(
@@ -625,6 +699,8 @@ def wrap_cmd(
         on_turn_captured=_on_turn,
         heal=heal,
         redact=redact,
+        heal_volatile_system=heal_volatile_system,
+        pin_cache_key=pin_cache_key,
     )
     rc = run_wrapped_command(command, config)
     if captured_count > 0:
@@ -879,3 +955,62 @@ def audit_claude_cmd(
                 cost_s,
             )
         console.print(sess_table)
+
+
+@app.command("demo")
+def demo_cmd(
+    output: Annotated[
+        Path,
+        typer.Option("-o", "--output", help="Destination path for the demo HTML X-Ray report."),
+    ] = Path("toknix-demo-xray.html"),
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open", help="Open the generated demo HTML report in your browser."),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Generate the offline 8-turn synthetic X-Ray demo (no API keys or GPU required)."""
+    analysis, simulation, target = generate_demo_report(output)
+    assert target is not None
+    size_kb = target.stat().st_size / 1024.0
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "output_path": str(target),
+                    "size_bytes": target.stat().st_size,
+                    "analysis": analysis.to_dict(),
+                    "simulation": simulation.to_dict(),
+                },
+                indent=2,
+            )
+        )
+    else:
+        console = Console()
+        body = (
+            f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
+            f"[bold]Prefix Reuse:[/bold]      {_fmt_pct(simulation.baseline_prefix_reuse_rate)} "
+            f"-> [green]{_fmt_pct(simulation.simulated_prefix_reuse_rate)}[/green] "
+            f"(rescued {simulation.tokens_rescued} tok / {simulation.blocks_rescued} blk)\n"
+            f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "
+            f"{analysis.total_evicted_tokens} tok (backend)\n"
+            f"[bold]Report Written:[/bold]    {target} ({size_kb:.1f} KiB, 0 external assets)"
+        )
+        console.print(Panel(body, title="toknix demo (synthetic trace)", border_style="cyan"))
+
+        table = Table(title="What-If Per-Fix Impact")
+        table.add_column("Fix", style="bold")
+        table.add_column("Reuse After", justify="right")
+        table.add_column("Tokens Rescued", justify="right")
+        table.add_column("Blocks Rescued", justify="right")
+        for impact in simulation.fix_impacts:
+            table.add_row(
+                impact.fix_id,
+                _fmt_pct(impact.simulated_prefix_reuse_rate),
+                str(impact.tokens_rescued),
+                str(impact.blocks_rescued),
+            )
+        console.print(table)
+
+    if open_browser:
+        webbrowser.open(target.resolve().as_uri())
