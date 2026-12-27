@@ -19,53 +19,15 @@ from toknix.models import (
     RootCauseCode,
     TokenCountMode,
     count_tokens,
-)
-
-_VOLATILE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    (
-        "iso_timestamp",
-        re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
-        "<TIMESTAMP>",
-    ),
-    (
-        "uuid",
-        re.compile(
-            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
-        ),
-        "<UUID>",
-    ),
-    (
-        "request_id",
-        re.compile(
-            r"(?i)\b(request[_-]?id|trace[_-]?id|session[_-]?id|run[_-]?id)"
-            r"(\s*[:=]\s*['\"]?)[A-Za-z0-9._-]+(['\"]?)"
-        ),
-        r"\1\2<ID>\3",
-    ),
-    ("date", re.compile(r"\b\d{4}-\d{2}-\d{2}\b"), "<DATE>"),
-    ("time", re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<TIME>"),
-    ("unix_timestamp", re.compile(r"\b1\d{9}(?:\d{3})?\b"), "<UNIX_TS>"),
-    (
-        "counter",
-        re.compile(r"(?i)\b(turn|step|iteration|attempt)(\s*[:=#]\s*|\s+)\d+\b"),
-        r"\1\2<N>",
-    ),
+    strip_volatile_patterns,
 )
 
 _MODEL_UNLOAD_THRESHOLD_MS = 500.0
 _ANCESTOR_LOOKBACK = 10
-
-
-def strip_volatile_patterns(text: str) -> tuple[str, list[str]]:
-    """Replace volatile timestamps, UUIDs, IDs, and counters with stable markers."""
-    normalized = text
-    matched_kinds: list[str] = []
-    for label, pattern, replacement in _VOLATILE_PATTERNS:
-        updated, count = pattern.subn(replacement, normalized)
-        if count > 0:
-            matched_kinds.append(label)
-            normalized = updated
-    return normalized, matched_kinds
+_REDACTED_DIFF_PLACEHOLDER = "[REDACTED — plaintext stripped, hashes & block metrics preserved]"
+_REDACTED_SYS_RE = re.compile(
+    r"^\[REDACTED:sys:\d+:h=[0-9a-f]{16}:stable=([0-9a-f]{16}):volatile=([^:\]]+):tok=\d+(?::\.*)?\]$"
+)
 
 
 def _split_prefix_sections(raw_bytes: bytes) -> tuple[bytes, bytes, bytes]:
@@ -204,6 +166,12 @@ def _system_matches(
     for blk_a, blk_b in zip(a.system_blocks, b.system_blocks, strict=True):
         if blk_a.cache_control != blk_b.cache_control:
             return False
+        m_a = _REDACTED_SYS_RE.match(blk_a.text)
+        m_b = _REDACTED_SYS_RE.match(blk_b.text)
+        if m_a is not None and m_b is not None:
+            if m_a.group(1) != m_b.group(1):
+                return False
+            continue
         norm_a, _ = strip_volatile_patterns(blk_a.text)
         norm_b, _ = strip_volatile_patterns(blk_b.text)
         if norm_a != norm_b:
@@ -367,8 +335,16 @@ def _classify_system_change(
                 continue
             if first_idx == 0 and details == []:
                 first_idx = idx
-            norm_a, kinds_a = strip_volatile_patterns(blk_a.text)
-            norm_b, kinds_b = strip_volatile_patterns(blk_b.text)
+            m_a = _REDACTED_SYS_RE.match(blk_a.text)
+            m_b = _REDACTED_SYS_RE.match(blk_b.text)
+            if m_a is not None and m_b is not None:
+                norm_a = m_a.group(1)
+                norm_b = m_b.group(1)
+                kinds_a = [k for k in m_a.group(2).split(",") if k and k != "none"]
+                kinds_b = [k for k in m_b.group(2).split(",") if k and k != "none"]
+            else:
+                norm_a, kinds_a = strip_volatile_patterns(blk_a.text)
+                norm_b, kinds_b = strip_volatile_patterns(blk_b.text)
             if (
                 blk_a.cache_control == blk_b.cache_control
                 and norm_a == norm_b
@@ -762,8 +738,12 @@ def diff_turns(
         causes.append(RootCauseCode.BREAKPOINT_MISCONFIGURED)
         details.extend(bp_findings)
 
-    diff_before = _excerpt_around(prev.raw_prefix_bytes, alignment.first_divergent_byte)
-    diff_after = _excerpt_around(curr.raw_prefix_bytes, alignment.first_divergent_byte)
+    if turn_a.redacted or turn_b.redacted:
+        diff_before = _REDACTED_DIFF_PLACEHOLDER
+        diff_after = _REDACTED_DIFF_PLACEHOLDER
+    else:
+        diff_before = _excerpt_around(prev.raw_prefix_bytes, alignment.first_divergent_byte)
+        diff_after = _excerpt_around(curr.raw_prefix_bytes, alignment.first_divergent_byte)
 
     return DivergenceReport(
         turn_id=turn_b.turn_id,
@@ -818,6 +798,7 @@ class SessionAnalysis:
     turn_reports: tuple[DivergenceReport, ...]
     healed_turns: int = 0
     total_evicted_tokens: int = 0
+    redacted_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -844,6 +825,7 @@ class SessionAnalysis:
             "turn_reports": [report.to_dict() for report in self.turn_reports],
             "healed_turns": self.healed_turns,
             "total_evicted_tokens": self.total_evicted_tokens,
+            "redacted_turns": self.redacted_turns,
         }
 
 
@@ -1040,6 +1022,7 @@ def analyze_session(
         turn_reports=tuple(reports),
         healed_turns=sum(1 for t in ordered if t.healed),
         total_evicted_tokens=evicted_total,
+        redacted_turns=sum(1 for t in ordered if t.redacted),
     )
 
 
