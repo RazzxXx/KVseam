@@ -27,6 +27,7 @@ from toknix.models import (
     parse_request_payload,
 )
 from toknix.proxy.config import ProxyConfig
+from toknix.proxy.healer import heal_request_body
 from toknix.store import SessionStore
 
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -198,6 +199,8 @@ def create_proxy_app(
         streamed: bool,
         telemetry: CacheTelemetry | None,
         proxy_errors: list[str],
+        healed: bool = False,
+        heal_actions: tuple[str, ...] = (),
     ) -> None:
         final_telemetry = telemetry
         if final_telemetry is None:
@@ -227,6 +230,8 @@ def create_proxy_app(
             normalized_payload=normalized,
             telemetry=final_telemetry,
             proxy_error="; ".join(proxy_errors) if proxy_errors else None,
+            healed=healed,
+            heal_actions=heal_actions,
         )
 
         stored_turn = turn
@@ -253,10 +258,26 @@ def create_proxy_app(
         provider = ProviderFormat.UNKNOWN
         model = ""
         proxy_errors: list[str] = []
+        outbound_body = raw_body
+        healed = False
+        heal_actions: tuple[str, ...] = ()
+
+        if is_post and config.heal:
+            try:
+                heal_res = heal_request_body(raw_body, endpoint=endpoint)
+                if heal_res.healed:
+                    outbound_body = heal_res.body
+                    healed = True
+                heal_actions = heal_res.actions
+            except Exception as exc:
+                proxy_errors.append(f"heal:{type(exc).__name__}: {exc}")
+                outbound_body = raw_body
+                healed = False
+                heal_actions = ()
 
         if is_post:
             try:
-                normalized = parse_request_payload(raw_body, endpoint=endpoint)
+                normalized = parse_request_payload(outbound_body, endpoint=endpoint)
                 provider = normalized.provider
                 model = normalized.model
             except Exception as exc:
@@ -271,7 +292,7 @@ def create_proxy_app(
             method=request.method,
             url=target_url,
             headers=req_headers,
-            content=raw_body if raw_body else None,
+            content=outbound_body if outbound_body else None,
         )
 
         start_perf = time.perf_counter()
@@ -335,7 +356,7 @@ def create_proxy_app(
                         )
                         await _persist_turn(
                             endpoint=endpoint,
-                            raw_body=raw_body,
+                            raw_body=outbound_body,
                             normalized=normalized,
                             provider=provider,
                             model=model,
@@ -345,6 +366,8 @@ def create_proxy_app(
                             streamed=True,
                             telemetry=telemetry,
                             proxy_errors=proxy_errors,
+                            healed=healed,
+                            heal_actions=heal_actions,
                         )
 
             return StreamingResponse(
@@ -369,7 +392,7 @@ def create_proxy_app(
                 proxy_errors.append(f"extract_telemetry:{type(exc).__name__}: {exc}")
             await _persist_turn(
                 endpoint=endpoint,
-                raw_body=raw_body,
+                raw_body=outbound_body,
                 normalized=normalized,
                 provider=provider,
                 model=model,
@@ -379,6 +402,8 @@ def create_proxy_app(
                 streamed=False,
                 telemetry=telemetry,
                 proxy_errors=proxy_errors,
+                healed=healed,
+                heal_actions=heal_actions,
             )
 
         resp_headers = _filter_headers(upstream_resp.headers, drop_content_encoding=True)

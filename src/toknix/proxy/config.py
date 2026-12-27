@@ -20,6 +20,7 @@ class ProxyConfig:
     session_id: str = "default"
     timeout_seconds: float = 300.0
     on_turn_captured: Callable[[CapturedTurn], None] | None = None
+    heal: bool = False
 
 
 __all__ = ["ProxyConfig"]
