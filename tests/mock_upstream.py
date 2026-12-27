@@ -313,10 +313,71 @@ def create_mock_upstream(
 
         return StreamingResponse(_anthropic_stream(), media_type="text/event-stream")
 
+    async def ollama_chat(request: Request) -> Response:
+        raw = await request.body()
+        headers_low = {k.lower(): v for k, v in request.headers.items()}
+        state.requests.append(
+            CapturedMockRequest(path=request.url.path, headers=headers_low, body=raw)
+        )
+        body_obj = _safe_parse_json(raw)
+        stream = bool(body_obj.get("stream", False))
+        model = str(body_obj.get("model", "llama3.1:8b"))
+        load_ms_raw = headers_low.get("x-mock-load-ms", "15")
+        try:
+            load_ms = max(0.0, float(load_ms_raw))
+        except ValueError:
+            load_ms = 15.0
+
+        norm = parse_request_payload(raw, endpoint=request.url.path)
+        kv = state.engine.evaluate(_tokenize_payload(norm))
+        eval_count = 4
+        load_ns = int(load_ms * 1_000_000.0)
+        prompt_eval_ns = int(max(1.0, (kv.prompt_tokens - kv.cached_tokens) * 0.5) * 1_000_000.0)
+
+        if not stream:
+            await _sleep_ms(first_chunk_delay_ms)
+            return JSONResponse(
+                {
+                    "model": model,
+                    "message": {"role": "assistant", "content": "Hello from Ollama mock"},
+                    "done": True,
+                    "prompt_eval_count": kv.prompt_tokens,
+                    "prompt_eval_cached_count": kv.cached_tokens,
+                    "eval_count": eval_count,
+                    "load_duration": load_ns,
+                    "prompt_eval_duration": prompt_eval_ns,
+                }
+            )
+
+        async def _ollama_stream() -> AsyncIterator[bytes]:
+            await _sleep_ms(first_chunk_delay_ms)
+            for piece in ("Hello ", "Ollama"):
+                chunk = {
+                    "model": model,
+                    "message": {"role": "assistant", "content": piece},
+                    "done": False,
+                }
+                yield (json.dumps(chunk, separators=(",", ":")) + "\n").encode()
+                await _sleep_ms(inter_chunk_delay_ms)
+            final = {
+                "model": model,
+                "message": {"role": "assistant", "content": ""},
+                "done": True,
+                "prompt_eval_count": kv.prompt_tokens,
+                "prompt_eval_cached_count": kv.cached_tokens,
+                "eval_count": eval_count,
+                "load_duration": load_ns,
+                "prompt_eval_duration": prompt_eval_ns,
+            }
+            yield (json.dumps(final, separators=(",", ":")) + "\n").encode()
+
+        return StreamingResponse(_ollama_stream(), media_type="application/x-ndjson")
+
     app = Starlette(
         routes=[
             Route("/v1/chat/completions", openai_chat, methods=["POST"]),
             Route("/v1/messages", anthropic_messages, methods=["POST"]),
+            Route("/api/chat", ollama_chat, methods=["POST"]),
         ]
     )
     return app, state

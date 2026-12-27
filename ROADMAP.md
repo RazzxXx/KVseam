@@ -23,7 +23,8 @@ Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
 - [x] `./tools/gate.sh` en verde.
 
 ## Hito 4 — Reporte HTML Autocontenido + Mock SSE Benchmark Suite
-- [ ] Salida Rich en terminal y reporte HTML autocontenido (cero assets externos) en `src/toknix/report/`.
-- [ ] Suite reproducible de benchmark con mock SSE documentada en `benchmarks/README.md`.
-- [ ] Actualización de `README.md` con quickstart real verificado.
-- [ ] `./tools/gate.sh` en verde.
+- [x] Salida Rich en terminal y reporte HTML autocontenido (cero assets externos) en `src/toknix/report/`.
+- [x] Comandos `wrap`, `doctor` y `report` en `src/toknix/cli/`.
+- [x] Suite reproducible de benchmark con mock/upstream documentada en `benchmarks/README.md`.
+- [x] Actualización de `README.md` con quickstart real verificado.
+- [x] `./tools/gate.sh` en verde.
