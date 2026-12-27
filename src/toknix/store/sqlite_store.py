@@ -21,7 +21,7 @@ from toknix.models import (
     canonical_json,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS turns (
     runtime_options_json TEXT,
     healed INTEGER NOT NULL DEFAULT 0,
     heal_actions_json TEXT,
+    cache_breakpoint_count INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     UNIQUE (session_id, seq_num)
 );
@@ -188,6 +189,11 @@ class SessionStore:
                     )
                 if "heal_actions_json" not in existing_cols:
                     self._conn.execute("ALTER TABLE turns ADD COLUMN heal_actions_json TEXT")
+                if "cache_breakpoint_count" not in existing_cols:
+                    self._conn.execute(
+                        "ALTER TABLE turns ADD COLUMN cache_breakpoint_count "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
                 row = self._conn.execute(
                     "SELECT MAX(version) AS version FROM schema_version"
                 ).fetchone()
@@ -329,6 +335,7 @@ class SessionStore:
             heal_actions_json = (
                 canonical_json(list(stored.heal_actions)) if stored.heal_actions else None
             )
+            cache_bp_count = len(norm.cache_breakpoints) if norm is not None else 0
             tel = stored.telemetry
 
             self._conn.execute(
@@ -339,9 +346,9 @@ class SessionStore:
                     prompt_tokens, cached_tokens, cache_creation_tokens, completion_tokens,
                     token_count_mode, request_raw_json, normalized_payload_json,
                     raw_usage_json, proxy_error, load_duration_ms, prompt_eval_duration_ms,
-                    runtime_options_json, healed, heal_actions_json
+                    runtime_options_json, healed, heal_actions_json, cache_breakpoint_count
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -371,6 +378,7 @@ class SessionStore:
                     runtime_opts_json,
                     1 if stored.healed else 0,
                     heal_actions_json,
+                    cache_bp_count,
                 ),
             )
             return stored
