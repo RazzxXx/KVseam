@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -11,6 +14,7 @@ from typing import Annotated
 import typer
 import uvicorn
 from rich.console import Console
+from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 
@@ -28,7 +32,8 @@ from toknix.proxy import (
     run_doctor_probe,
     run_wrapped_command,
 )
-from toknix.report import render_gate_markdown, write_xray_report
+from toknix.report import render_gate_markdown, render_live_dashboard, write_xray_report
+from toknix.store import SessionStore
 
 app = typer.Typer(
     name="toknix",
@@ -61,12 +66,14 @@ def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
     """Render a concise startup banner showing proxy endpoints and usage hints."""
     local_base = f"http://{config.host}:{config.port}"
     heal_line = "[green]enabled[/green]" if config.heal else "disabled"
+    redact_line = "[yellow]enabled[/yellow]" if config.redact else "disabled"
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
         f"[bold]Upstream:[/bold]     {config.upstream_url}\n"
         f"[bold]SQLite DB:[/bold]    {config.db_path}\n"
         f"[bold]Session ID:[/bold]   {config.session_id}\n"
-        f"[bold]Auto-Heal:[/bold]    {heal_line}\n\n"
+        f"[bold]Auto-Heal:[/bold]    {heal_line}\n"
+        f"[bold]Redact Mode:[/bold]  {redact_line}\n\n"
         f"[dim]Point your client at Toknix:[/dim]\n"
         f"  OPENAI_BASE_URL={local_base}/v1\n"
         f"  ANTHROPIC_BASE_URL={local_base}"
@@ -85,11 +92,12 @@ def render_turn_summary(turn: CapturedTurn, console: Console) -> None:
     mode_tag = "sse" if turn.streamed else "json"
     model_str = turn.model or "-"
     heal_tag = f" [green][healed:{','.join(turn.heal_actions)}][/green]" if turn.healed else ""
+    redact_tag = " [yellow][redacted][/yellow]" if turn.redacted else ""
     err_suffix = f" [yellow]fail-open({turn.proxy_error})[/yellow]" if turn.proxy_error else ""
     console.print(
         f"[bold]#{turn.seq_num}[/bold] [{turn.status_code}] {turn.provider.value} "
         f"{model_str} ({mode_tag}) ttft={ttft_str} total={turn.total_latency_ms:.1f}ms "
-        f"cache={cached_str}/{prompt_str} [{metric_tag}]{heal_tag}{err_suffix}"
+        f"cache={cached_str}/{prompt_str} [{metric_tag}]{heal_tag}{redact_tag}{err_suffix}"
     )
 
 
@@ -124,12 +132,45 @@ def proxy_cmd(
             ),
         ),
     ] = False,
+    redact: Annotated[
+        bool,
+        typer.Option(
+            "--redact",
+            help="Strip prompt/message/tool plaintext before writing to SQLite or JSONL.",
+        ),
+    ] = False,
+    live: Annotated[
+        bool,
+        typer.Option(
+            "--live",
+            help="Render a live Rich dashboard (auto-falls back to line logs if non-TTY).",
+        ),
+    ] = False,
 ) -> None:
     """Run the fail-open HTTP/SSE capture proxy in front of an LLM upstream."""
     session_id = session or f"sess-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     console = Console()
+    use_live = live and sys.stdout.isatty()
+    captured_lock = threading.Lock()
+    captured_turns: list[CapturedTurn] = []
+    live_ctx: Live | None = None
 
     def _on_turn(turn: CapturedTurn) -> None:
+        if use_live and live_ctx is not None:
+            with captured_lock:
+                captured_turns.append(turn)
+                snapshot = list(captured_turns)
+            live_ctx.update(
+                render_live_dashboard(
+                    snapshot,
+                    session_id=session_id,
+                    target_label=f"{upstream} -> {db}",
+                    heal=heal,
+                    redact=redact,
+                ),
+                refresh=True,
+            )
+            return
         render_turn_summary(turn, console)
 
     config = ProxyConfig(
@@ -140,9 +181,24 @@ def proxy_cmd(
         session_id=session_id,
         on_turn_captured=_on_turn,
         heal=heal,
+        redact=redact,
     )
-    render_proxy_banner(config, console)
     proxy_app = create_proxy_app(config)
+    if use_live:
+        initial = render_live_dashboard(
+            (),
+            session_id=session_id,
+            target_label=f"{upstream} -> {db}",
+            heal=heal,
+            redact=redact,
+        )
+        with Live(initial, console=console, refresh_per_second=4, screen=False) as active_live:
+            live_ctx = active_live
+            uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+        return
+    if live and not sys.stdout.isatty():
+        console.print("[dim]--live requested on non-TTY stdout; falling back to line logs.[/dim]")
+    render_proxy_banner(config, console)
     uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
 
 
@@ -533,6 +589,13 @@ def wrap_cmd(
             ),
         ),
     ] = False,
+    redact: Annotated[
+        bool,
+        typer.Option(
+            "--redact",
+            help="Strip prompt/message/tool plaintext before writing to SQLite or JSONL.",
+        ),
+    ] = False,
 ) -> None:
     """Run a command with LLM env vars routed through an ephemeral local Toknix proxy."""
     command = list(ctx.args)
@@ -559,6 +622,7 @@ def wrap_cmd(
         session_id=session_id,
         on_turn_captured=_on_turn,
         heal=heal,
+        redact=redact,
     )
     rc = run_wrapped_command(command, config)
     if captured_count > 0:
@@ -637,3 +701,79 @@ def doctor_cmd(
     console.print(Panel(body, title="toknix doctor", border_style=border))
     if not result.reachable:
         raise typer.Exit(code=1)
+
+
+def _read_watch_snapshot(db_path: Path, session: str | None) -> tuple[str, list[CapturedTurn]]:
+    if not db_path.exists():
+        return (session or "waiting"), []
+    with SessionStore(db_path) as store:
+        if session is not None:
+            return session, store.list_turns(session)
+        sessions = store.list_sessions()
+        if not sessions:
+            return "waiting", []
+        resolved = sessions[-1].session_id
+        return resolved, store.list_turns(resolved)
+
+
+@app.command("watch")
+def watch_cmd(
+    db_path: Annotated[Path, typer.Argument(help="SQLite WAL session database to watch.")],
+    session: Annotated[str | None, typer.Option("--session", help="Session ID to watch.")] = None,
+    interval: Annotated[
+        float, typer.Option("--interval", help="Polling interval in seconds.")
+    ] = 0.5,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens.")
+    ] = 16,
+    input_price: Annotated[
+        float | None,
+        typer.Option("--input-price", help="Override input price in USD per 1M tokens."),
+    ] = None,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Override expected cache TTL in seconds.")
+    ] = None,
+    once: Annotated[
+        bool, typer.Option("--once", help="Render one snapshot and exit immediately.")
+    ] = False,
+) -> None:
+    """Watch a live SQLite WAL session database from a second terminal."""
+    console = Console()
+    poll_interval = max(0.1, interval)
+    resolved_session, turns = _read_watch_snapshot(db_path, session)
+    dashboard = render_live_dashboard(
+        turns,
+        session_id=resolved_session,
+        target_label=str(db_path),
+        block_size=block_size,
+        input_price_per_mtok=input_price,
+        ttl_seconds=ttl_seconds,
+    )
+    if once or not sys.stdout.isatty():
+        console.print(dashboard)
+        return
+
+    refresh_rate = max(1, min(10, round(1.0 / poll_interval)))
+    try:
+        with Live(
+            dashboard,
+            console=console,
+            refresh_per_second=refresh_rate,
+            screen=False,
+        ) as live_ctx:
+            while True:
+                time.sleep(poll_interval)
+                resolved_session, turns = _read_watch_snapshot(db_path, session)
+                live_ctx.update(
+                    render_live_dashboard(
+                        turns,
+                        session_id=resolved_session,
+                        target_label=str(db_path),
+                        block_size=block_size,
+                        input_price_per_mtok=input_price,
+                        ttl_seconds=ttl_seconds,
+                    ),
+                    refresh=True,
+                )
+    except KeyboardInterrupt:
+        return
