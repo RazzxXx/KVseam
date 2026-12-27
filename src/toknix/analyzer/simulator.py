@@ -118,7 +118,12 @@ def _transform_turns(
                 replace(tool, index=new_idx) for new_idx, tool in enumerate(ordered_tools)
             )
 
-        raw_prefix = build_raw_prefix_bytes(sys_blocks, tools, norm.messages)
+        raw_prefix = build_raw_prefix_bytes(
+            sys_blocks,
+            tools,
+            norm.messages,
+            provider=norm.provider,
+        )
         new_norm = replace(
             norm,
             system_blocks=sys_blocks,

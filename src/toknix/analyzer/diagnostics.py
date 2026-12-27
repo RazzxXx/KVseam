@@ -146,12 +146,20 @@ def compute_block_alignment(
 
     prev_sys, prev_tool, _ = _split_prefix_sections(prev_bytes)
     curr_sys, curr_tool, _ = _split_prefix_sections(curr_bytes)
-    if prev_sys != curr_sys:
-        culprit_section = "system"
-    elif prev_tool != curr_tool:
-        culprit_section = "tools"
+    if curr.provider is ProviderFormat.ANTHROPIC_MESSAGES:
+        if prev_tool != curr_tool:
+            culprit_section = "tools"
+        elif prev_sys != curr_sys:
+            culprit_section = "system"
+        else:
+            culprit_section = "messages"
     else:
-        culprit_section = "messages"
+        if prev_sys != curr_sys:
+            culprit_section = "system"
+        elif prev_tool != curr_tool:
+            culprit_section = "tools"
+        else:
+            culprit_section = "messages"
 
     matched_text = prev_bytes[:first_byte].decode("utf-8", errors="replace")
     matched_raw = count_tokens(matched_text, model=effective_model or None).count
@@ -213,9 +221,32 @@ def _default_min_cacheable(turn: CapturedTurn, block_size: int) -> int:
 
 def _has_anthropic_cache_control(turn: CapturedTurn) -> bool:
     norm = turn.normalized_payload
-    if norm is not None and any(block.cache_control for block in norm.system_blocks):
+    if norm is not None and (
+        norm.has_cache_control or any(block.cache_control for block in norm.system_blocks)
+    ):
         return True
     return "cache_control" in turn.request_raw_json
+
+
+def _runner_options_recommendation(changed_keys: list[str]) -> str:
+    if "options.num_ctx" in changed_keys or "options.num_gpu" in changed_keys:
+        return (
+            "Pin a consistent options.num_ctx and options.num_gpu across requests to prevent "
+            "Ollama runner reloads and KV-cache invalidation."
+        )
+    if "keep_alive" in changed_keys:
+        return "Keep keep_alive consistent (e.g. '30m' or -1) so the runner stays resident."
+    if any(k in changed_keys for k in ("thinking", "effort", "output_config.effort")):
+        return (
+            "Avoid toggling thinking/effort mid-session; Anthropic thinking/effort settings "
+            "invalidate cached message prefixes."
+        )
+    if "tool_choice" in changed_keys:
+        return (
+            "Keep tool_choice stable across turns; changing tool_choice can invalidate "
+            "tool/system prompt caches."
+        )
+    return "Keep runner/output options (e.g. response_format) consistent across turns in a session."
 
 
 def _classify_system_change(
@@ -365,65 +396,98 @@ def diff_turns(
             turn_b.provider is not ProviderFormat.ANTHROPIC_MESSAGES
             or _has_anthropic_cache_control(turn_b)
         )
+        prev_opts = dict(prev.runtime_options)
+        curr_opts = dict(curr.runtime_options)
+        changed_opt_keys = sorted(
+            k for k in set(prev_opts) | set(curr_opts) if prev_opts.get(k) != curr_opts.get(k)
+        )
+        base_tokens = (
+            min(turn_a.telemetry.prompt_tokens, prompt_toks)
+            if (turn_a.telemetry.prompt_tokens is not None and prompt_toks is not None)
+            else min(
+                alignment.matched_prefix_tokens, prompt_toks or alignment.matched_prefix_tokens
+            )
+        )
+        expected_reusable = (base_tokens // block_size) * block_size
+        cache_drop = (
+            cached is not None
+            and expected_reusable >= effective_min
+            and cached < expected_reusable * 0.5
+        )
+        high_load = (
+            tel.load_duration_ms is not None and tel.load_duration_ms >= _MODEL_UNLOAD_THRESHOLD_MS
+        )
+        if changed_opt_keys and (cache_drop or high_load or cached is None):
+            keys_label = ", ".join(changed_opt_keys)
+            return DivergenceReport(
+                turn_id=turn_b.turn_id,
+                previous_turn_id=turn_a.turn_id,
+                alignment=alignment,
+                root_causes=(RootCauseCode.RUNNER_OPTIONS_DRIFT,),
+                summary=(
+                    f"Prefix text matched byte-for-byte, but runtime option(s) changed: "
+                    f"{keys_label}."
+                ),
+                recommendation=_runner_options_recommendation(changed_opt_keys),
+                details=tuple(
+                    f"{k}: {prev_opts.get(k, '<unset>')} -> {curr_opts.get(k, '<unset>')}"
+                    for k in changed_opt_keys
+                ),
+                seq_num=turn_b.seq_num,
+                compared_to_seq_num=turn_a.seq_num,
+                culprit_field=changed_opt_keys[0],
+            )
         if (
             cached is not None
             and prompt_toks is not None
             and prompt_toks >= effective_min
             and anthropic_opt_in_ok
+            and cache_drop
         ):
-            base_tokens = (
-                min(turn_a.telemetry.prompt_tokens, prompt_toks)
-                if turn_a.telemetry.prompt_tokens is not None
-                else min(alignment.matched_prefix_tokens, prompt_toks)
-            )
-            expected_reusable = (base_tokens // block_size) * block_size
-            if expected_reusable >= effective_min and cached < expected_reusable * 0.5:
-                if (
-                    tel.load_duration_ms is not None
-                    and tel.load_duration_ms >= _MODEL_UNLOAD_THRESHOLD_MS
-                ):
-                    return DivergenceReport(
-                        turn_id=turn_b.turn_id,
-                        previous_turn_id=turn_a.turn_id,
-                        alignment=alignment,
-                        root_causes=(RootCauseCode.MODEL_UNLOADED_EVICTION,),
-                        summary=(
-                            f"Prefix matched byte-for-byte, but cached_tokens dropped to "
-                            f"{cached}/{expected_reusable} after {tel.load_duration_ms:.0f}ms load."
-                        ),
-                        recommendation=(
-                            "Increase Ollama keep_alive (e.g. keep_alive: '30m' or -1) to prevent "
-                            "the model and its KV-cache from being unloaded between turns."
-                        ),
-                        details=(
-                            f"load_duration_ms={tel.load_duration_ms:.1f}",
-                            f"backend_cached={cached}, expected>={expected_reusable}",
-                        ),
-                        seq_num=turn_b.seq_num,
-                        compared_to_seq_num=turn_a.seq_num,
-                        culprit_field="runtime.keep_alive",
-                    )
+            if high_load:
+                assert tel.load_duration_ms is not None
                 return DivergenceReport(
                     turn_id=turn_b.turn_id,
                     previous_turn_id=turn_a.turn_id,
                     alignment=alignment,
-                    root_causes=(RootCauseCode.SERVER_EVICTION_SUSPECTED,),
+                    root_causes=(RootCauseCode.MODEL_UNLOADED_EVICTION,),
                     summary=(
-                        f"Prefix matched byte-for-byte, yet backend cached only "
-                        f"{cached} of ~{expected_reusable} reusable tokens."
+                        f"Prefix matched byte-for-byte, but cached_tokens dropped to "
+                        f"{cached}/{expected_reusable} after {tel.load_duration_ms:.0f}ms load."
                     ),
                     recommendation=(
-                        "Check server KV-cache capacity (LRU eviction), TTL expiration, "
-                        "or routing affinity across backend replicas."
+                        "Increase Ollama keep_alive (e.g. keep_alive: '30m' or -1) to prevent "
+                        "the model and its KV-cache from being unloaded between turns."
                     ),
                     details=(
+                        f"load_duration_ms={tel.load_duration_ms:.1f}",
                         f"backend_cached={cached}, expected>={expected_reusable}",
-                        f"min_cacheable_tokens={effective_min}",
                     ),
                     seq_num=turn_b.seq_num,
                     compared_to_seq_num=turn_a.seq_num,
-                    culprit_field="server.kv_cache",
+                    culprit_field="runtime.keep_alive",
                 )
+            return DivergenceReport(
+                turn_id=turn_b.turn_id,
+                previous_turn_id=turn_a.turn_id,
+                alignment=alignment,
+                root_causes=(RootCauseCode.SERVER_EVICTION_SUSPECTED,),
+                summary=(
+                    f"Prefix matched byte-for-byte, yet backend cached only "
+                    f"{cached} of ~{expected_reusable} reusable tokens."
+                ),
+                recommendation=(
+                    "Check server KV-cache capacity (LRU eviction), TTL expiration, "
+                    "or routing affinity across backend replicas."
+                ),
+                details=(
+                    f"backend_cached={cached}, expected>={expected_reusable}",
+                    f"min_cacheable_tokens={effective_min}",
+                ),
+                seq_num=turn_b.seq_num,
+                compared_to_seq_num=turn_a.seq_num,
+                culprit_field="server.kv_cache",
+            )
 
         return DivergenceReport(
             turn_id=turn_b.turn_id,
@@ -575,6 +639,7 @@ class SessionAnalysis:
     is_estimated: bool
     root_cause_counts: tuple[tuple[RootCauseCode, int], ...]
     turn_reports: tuple[DivergenceReport, ...]
+    healed_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -599,6 +664,7 @@ class SessionAnalysis:
                 {"code": code.value, "count": count} for code, count in self.root_cause_counts
             ],
             "turn_reports": [report.to_dict() for report in self.turn_reports],
+            "healed_turns": self.healed_turns,
         }
 
 
@@ -773,6 +839,7 @@ def analyze_session(
         is_estimated=any(rep.alignment.is_estimated for rep in reports),
         root_cause_counts=tuple(cause_counter.most_common()),
         turn_reports=tuple(reports),
+        healed_turns=sum(1 for t in ordered if t.healed),
     )
 
 
