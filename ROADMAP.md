@@ -9,11 +9,11 @@ Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
 - [x] `./tools/gate.sh` en verde.
 
 ## Hito 2 — Proxy Async Fail-Open + SSE Streaming + TTFT
-- [ ] Proxy HTTP/SSE async en `src/toknix/proxy/` (OpenAI Chat, Responses y Anthropic Messages según `docs/PAYLOAD_CONTRACTS.md`).
-- [ ] Garantía fail-open: ante errores internos, reenvío intacto de bytes y streaming.
-- [ ] Medición de TTFT y captura de metadatos de caché en `store`.
-- [ ] Tests con `respx` / ASGI verificando streaming SSE y modo fail-open.
-- [ ] `./tools/gate.sh` en verde.
+- [x] Proxy HTTP/SSE async en `src/toknix/proxy/` (OpenAI Chat, Responses, Anthropic Messages y Ollama según `docs/PAYLOAD_CONTRACTS.md`).
+- [x] Garantía fail-open: ante errores internos, reenvío intacto de bytes y streaming.
+- [x] Medición de TTFT y captura de metadatos de caché en `store`.
+- [x] Tests con mock KV-cache ASGI verificando streaming SSE y modo fail-open.
+- [x] `./tools/gate.sh` en verde.
 
 ## Hito 3 — Motor Determinista de Causas Raíz + `analyze` / `diff` / `gate`
 - [ ] Analizador determinista de prefix caching y tool-schema drift en `src/toknix/analyzer/`.

@@ -1,0 +1,484 @@
+"""End-to-end tests for the async fail-open proxy, KV-cache mock, and CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import socket
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+import uvicorn
+from mock_upstream import MockKVCacheEngine, create_mock_upstream
+from rich.console import Console
+from starlette.applications import Starlette
+from typer.testing import CliRunner
+
+from toknix.cli.main import app as cli_app
+from toknix.cli.main import render_proxy_banner, render_turn_summary
+from toknix.models import (
+    CacheTelemetry,
+    CapturedTurn,
+    ProviderFormat,
+    TokenCountMode,
+)
+from toknix.proxy import ProxyConfig, create_proxy_app
+from toknix.proxy import app as proxy_app_mod
+from toknix.store import SessionStore
+
+
+def _words(prefix: str, count: int) -> str:
+    return " ".join(f"{prefix}{i}" for i in range(count))
+
+
+def _sqlite_all_bytes(db_path: Path) -> bytes:
+    data = db_path.read_bytes() if db_path.exists() else b""
+    wal_path = Path(f"{db_path}-wal")
+    if wal_path.exists():
+        data += wal_path.read_bytes()
+    return data
+
+
+def test_mock_kv_cache_lru_eviction() -> None:
+    engine = MockKVCacheEngine(block_size=16, max_blocks=2)
+    block_a = _words("a", 16)
+    block_b = _words("b", 16)
+    block_c = _words("c", 16)
+
+    # Cold insert A (1 block)
+    r1 = engine.evaluate(block_a.split())
+    assert r1.cached_tokens == 0
+    assert r1.total_blocks == 1
+
+    # Hit A
+    r2 = engine.evaluate(block_a.split())
+    assert r2.cached_tokens == 16
+
+    # Insert B (2 blocks total, at capacity)
+    r3 = engine.evaluate(block_b.split())
+    assert r3.cached_tokens == 0
+    assert engine.cached_block_count == 2
+
+    # Touch A so B becomes least recently used
+    assert engine.evaluate(block_a.split()).cached_tokens == 16
+
+    # Insert C -> evicts B, keeps A and C
+    assert engine.evaluate(block_c.split()).cached_tokens == 0
+    assert engine.cached_block_count == 2
+
+    assert engine.evaluate(block_a.split()).cached_tokens == 16
+    assert engine.evaluate(block_b.split()).cached_tokens == 0
+
+
+async def test_proxy_sse_byte_exact_openai_and_anthropic(tmp_path: Path) -> None:
+    db_file = tmp_path / "byte_exact.sqlite"
+    upstream_direct, _ = create_mock_upstream(block_size=16)
+    upstream_proxied, _ = create_mock_upstream(block_size=16)
+
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="s-exact"),
+        transport=httpx.ASGITransport(app=upstream_proxied),
+    )
+
+    openai_req = {
+        "model": "gpt-4o-mini",
+        "stream": True,
+        "messages": [
+            {"role": "system", "content": _words("sys", 16)},
+            {"role": "user", "content": _words("usr", 4)},
+        ],
+    }
+    anthropic_req = {
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 64,
+        "stream": True,
+        "system": _words("asys", 16),
+        "messages": [{"role": "user", "content": _words("ausr", 4)}],
+    }
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_direct), base_url="http://mock.local"
+        ) as direct_client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+        ) as proxy_client,
+    ):
+        d_openai = await direct_client.post("/v1/chat/completions", json=openai_req)
+        p_openai = await proxy_client.post("/v1/chat/completions", json=openai_req)
+        assert d_openai.status_code == 200
+        assert p_openai.status_code == 200
+        assert p_openai.content == d_openai.content
+
+        d_anth = await direct_client.post("/v1/messages", json=anthropic_req)
+        p_anth = await proxy_client.post("/v1/messages", json=anthropic_req)
+        assert d_anth.status_code == 200
+        assert p_anth.status_code == 200
+        assert p_anth.content == d_anth.content
+
+    with SessionStore(db_file) as store:
+        turns = store.list_turns("s-exact")
+        assert len(turns) == 2
+        assert turns[0].provider is ProviderFormat.OPENAI_CHAT
+        assert turns[0].streamed is True
+        assert turns[1].provider is ProviderFormat.ANTHROPIC_MESSAGES
+        assert turns[1].streamed is True
+
+
+async def test_proxy_kv_cache_hits_misses_and_llamacpp_timings(tmp_path: Path) -> None:
+    db_file = tmp_path / "kv.sqlite"
+    upstream_app, _ = create_mock_upstream(block_size=16, max_blocks=64)
+    store = SessionStore(db_file)
+    try:
+        proxy_app = create_proxy_app(
+            ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="kv-sess"),
+            store=store,
+            transport=httpx.ASGITransport(app=upstream_app),
+        )
+        shared_sys = _words("sys", 18)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+        ) as client:
+            # Turn 1: cold miss
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [
+                        {"role": "system", "content": shared_sys},
+                        {"role": "user", "content": "one two"},
+                    ],
+                },
+            )
+            assert r1.status_code == 200
+
+            # Turn 2: same prefix -> at least 16 tokens cached
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [
+                        {"role": "system", "content": shared_sys},
+                        {"role": "user", "content": "one two"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "next turn"},
+                    ],
+                },
+            )
+            assert r2.status_code == 200
+
+            # Turn 3: mutated system prompt -> 0 cached tokens
+            r3 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [
+                        {"role": "system", "content": _words("mutated", 18)},
+                        {"role": "user", "content": "one two"},
+                    ],
+                },
+            )
+            assert r3.status_code == 200
+
+            # Turn 4: llama.cpp timings format (cache hit via timings.cache_n)
+            r4 = await client.post(
+                "/v1/chat/completions",
+                headers={"x-mock-format": "llamacpp"},
+                json={
+                    "model": "llama3.1:8b",
+                    "stream": False,
+                    "messages": [
+                        {"role": "system", "content": _words("mutated", 18)},
+                        {"role": "user", "content": "one two"},
+                    ],
+                },
+            )
+            assert r4.status_code == 200
+
+        turns = store.list_turns("kv-sess")
+        assert len(turns) == 4
+        assert turns[0].telemetry.cached_tokens == 0
+        assert turns[1].telemetry.cached_tokens is not None
+        assert turns[1].telemetry.cached_tokens >= 16
+        assert turns[2].telemetry.cached_tokens == 0
+        assert turns[3].telemetry.cached_tokens is not None
+        assert turns[3].telemetry.cached_tokens >= 16
+        assert turns[3].telemetry.token_count_mode is TokenCountMode.BACKEND_REPORTED
+    finally:
+        store.close()
+
+
+@asynccontextmanager
+async def _run_loopback_asgi(app: Starlette) -> AsyncIterator[str]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = int(sock.getsockname()[1])
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        deadline = time.perf_counter() + 5.0
+        while not server.started:
+            if task.done():
+                task.result()
+                raise RuntimeError("Loopback server exited before starting")
+            if time.perf_counter() >= deadline:
+                raise TimeoutError("Timed out waiting for loopback server to start")
+            await asyncio.sleep(0.01)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        await task
+        sock.close()
+
+
+async def test_proxy_measures_real_ttft_before_total_latency(tmp_path: Path) -> None:
+    db_file = tmp_path / "ttft.sqlite"
+    upstream_app, _ = create_mock_upstream(
+        block_size=16,
+        first_chunk_delay_ms=25.0,
+        inter_chunk_delay_ms=30.0,
+    )
+
+    async with _run_loopback_asgi(upstream_app) as upstream_url:
+        # Also exercises /v1 deduplication when upstream_url already ends with /v1
+        proxy_app = create_proxy_app(
+            ProxyConfig(
+                upstream_url=f"{upstream_url}/v1",
+                db_path=db_file,
+                session_id="ttft-sess",
+            )
+        )
+        async with (
+            _run_loopback_asgi(proxy_app) as proxy_url,
+            httpx.AsyncClient(base_url=proxy_url) as client,
+        ):
+            start = time.perf_counter()
+            client_first_chunk_ms: float | None = None
+            chunks: list[bytes] = []
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": _words("u", 16)}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                async for chunk in resp.aiter_raw():
+                    if chunk:
+                        if client_first_chunk_ms is None:
+                            client_first_chunk_ms = (time.perf_counter() - start) * 1000.0
+                        chunks.append(chunk)
+            client_total_ms = (time.perf_counter() - start) * 1000.0
+
+    full_body = b"".join(chunks)
+    assert b"data: [DONE]\n\n" in full_body
+    assert client_first_chunk_ms is not None
+    assert client_total_ms - client_first_chunk_ms >= 35.0
+
+    with SessionStore(db_file) as store:
+        turns = store.list_turns("ttft-sess")
+        assert len(turns) == 1
+        turn = turns[0]
+        assert turn.ttft_ms is not None
+        assert turn.ttft_ms >= 15.0
+        assert turn.total_latency_ms - turn.ttft_ms >= 35.0
+        assert turn.telemetry.token_count_mode is TokenCountMode.BACKEND_REPORTED
+        assert turn.telemetry.prompt_tokens is not None
+        assert turn.telemetry.cached_tokens == 0
+
+
+async def test_proxy_forwards_but_never_persists_secrets(tmp_path: Path) -> None:
+    db_file = tmp_path / "secrets.sqlite"
+    upstream_app, state = create_mock_upstream(block_size=16)
+    openai_secret = "sk-secret-openai-999"
+    anth_secret = "sk-ant-secret-888"
+
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="sec-sess"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+    ) as client:
+        r1 = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {openai_secret}"},
+            json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        r2 = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": anth_secret, "anthropic-version": "2023-06-01"},
+            json={
+                "model": "claude-3-5-sonnet-20241022",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+
+    # Upstream received credentials untouched
+    assert state.requests[0].headers["authorization"] == f"Bearer {openai_secret}"
+    assert state.requests[1].headers["x-api-key"] == anth_secret
+    assert state.requests[1].headers["anthropic-version"] == "2023-06-01"
+
+    # SQLite DB + WAL bytes must not contain either secret
+    raw_db = _sqlite_all_bytes(db_file)
+    assert openai_secret.encode() not in raw_db
+    assert anth_secret.encode() not in raw_db
+
+
+async def test_proxy_fail_open_on_store_parser_and_malformed_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "failopen.sqlite"
+    upstream_app, state = create_mock_upstream(block_size=16)
+
+    # 1. Force store.record_turn to fail -> SSE stream still returns HTTP 200 intact
+    store = SessionStore(db_file)
+    try:
+
+        def _broken_record(_turn: CapturedTurn) -> CapturedTurn:
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(store, "record_turn", _broken_record)
+        proxy_store_fail = create_proxy_app(
+            ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="fo-1"),
+            store=store,
+            transport=httpx.ASGITransport(app=upstream_app),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_store_fail), base_url="http://proxy.local"
+        ) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4o-mini",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert resp.status_code == 200
+            assert b"data: [DONE]\n\n" in resp.content
+    finally:
+        store.close()
+
+    # 2. Force parse_request_payload to fail -> HTTP 200 intact AND proxy_error recorded
+    def _broken_parse(*_args: object, **_kwargs: object) -> object:
+        raise ValueError("parser exploded")
+
+    monkeypatch.setattr(proxy_app_mod, "parse_request_payload", _broken_parse)
+    db_file_2 = tmp_path / "failopen_parse.sqlite"
+    proxy_parse_fail = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file_2, session_id="fo-2"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_parse_fail), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert b"Hello " in resp.content
+        assert b"data: [DONE]\n\n" in resp.content
+
+    with SessionStore(db_file_2) as store_2:
+        turns = store_2.list_turns("fo-2")
+        assert len(turns) == 1
+        assert turns[0].proxy_error is not None
+        assert "parser exploded" in turns[0].proxy_error
+
+    # 3. Malformed JSON request body forwarded intact to upstream
+    monkeypatch.undo()
+    db_file_3 = tmp_path / "failopen_badjson.sqlite"
+    proxy_bad = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file_3, session_id="fo-3"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+    bad_bytes = b"{not valid json"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_bad), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            content=bad_bytes,
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 200
+    assert state.requests[-1].body == bad_bytes
+    assert json.loads(resp.content)["choices"][0]["message"]["content"] == "Hello from mock"
+
+
+def test_cli_proxy_help_banner_and_turn_summary() -> None:
+    runner = CliRunner()
+    result = runner.invoke(cli_app, ["proxy", "--help"])
+    assert result.exit_code == 0
+    for flag in ("--upstream", "--host", "--port", "--db", "--session"):
+        assert flag in result.output
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    cfg = ProxyConfig(
+        upstream_url="http://127.0.0.1:11434",
+        host="127.0.0.1",
+        port=8787,
+        db_path=Path("trace.sqlite"),
+        session_id="demo-1",
+    )
+    render_proxy_banner(cfg, console)
+    banner_out = buf.getvalue()
+    assert "http://127.0.0.1:8787" in banner_out
+    assert "http://127.0.0.1:11434" in banner_out
+    assert "OPENAI_BASE_URL=http://127.0.0.1:8787/v1" in banner_out
+    assert "ANTHROPIC_BASE_URL=http://127.0.0.1:8787" in banner_out
+
+    turn = CapturedTurn(
+        turn_id="t1",
+        session_id="demo-1",
+        seq_num=1,
+        timestamp_utc="2026-12-27T00:00:00+00:00",
+        provider=ProviderFormat.OPENAI_CHAT,
+        endpoint="/v1/chat/completions",
+        model="gpt-4o-mini",
+        ttft_ms=14.2,
+        total_latency_ms=42.8,
+        status_code=200,
+        streamed=True,
+        request_raw_json="{}",
+        normalized_payload=None,
+        telemetry=CacheTelemetry(
+            prompt_tokens=64,
+            cached_tokens=48,
+            completion_tokens=8,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        ),
+        proxy_error=None,
+    )
+    render_turn_summary(turn, console)
+    summary_out = buf.getvalue()
+    assert "#1" in summary_out
+    assert "48/64" in summary_out
+    assert "75%" in summary_out
