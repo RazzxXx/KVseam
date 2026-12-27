@@ -21,7 +21,13 @@ from toknix.analyzer import (
     simulate_what_if,
 )
 from toknix.models import CapturedTurn, RootCauseCode
-from toknix.proxy import ProxyConfig, create_proxy_app
+from toknix.proxy import (
+    ProxyConfig,
+    create_proxy_app,
+    run_doctor_probe,
+    run_wrapped_command,
+)
+from toknix.report import write_xray_report
 
 app = typer.Typer(
     name="toknix",
@@ -348,3 +354,149 @@ def gate_cmd(
         f"(session={analysis.session_id}, prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
         f"tool_drift={len(tool_drift_turns)})"
     )
+
+
+@app.command("report")
+def report_cmd(
+    source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
+    output: Annotated[
+        Path, typer.Option("-o", "--output", help="Destination path for the HTML X-Ray report.")
+    ] = Path("xray.html"),
+    session: Annotated[str | None, typer.Option("--session", help="Session ID to export.")] = None,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens.")
+    ] = 16,
+) -> None:
+    """Generate a self-contained interactive HTML KV-Block X-Ray report."""
+    try:
+        target = write_xray_report(source, output, session_id=session, block_size=block_size)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    size_kb = target.stat().st_size / 1024.0
+    Console().print(
+        f"[bold green]Report written:[/bold green] {target} ({size_kb:.1f} KiB, 0 external assets)"
+    )
+
+
+@app.command(
+    "wrap",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def wrap_cmd(
+    ctx: typer.Context,
+    upstream: Annotated[
+        str,
+        typer.Option("--upstream", help="Upstream LLM base URL."),
+    ],
+    db: Annotated[
+        Path,
+        typer.Option("--db", help="SQLite WAL database path."),
+    ] = Path("session.sqlite"),
+    session: Annotated[
+        str | None,
+        typer.Option("--session", help="Session ID (defaults to UTC timestamped id)."),
+    ] = None,
+) -> None:
+    """Run a command with LLM env vars routed through an ephemeral local Toknix proxy."""
+    command = list(ctx.args)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        typer.echo("Error: Provide a command after '--'.", err=True)
+        raise typer.Exit(code=2)
+
+    session_id = session or f"wrap-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
+    console = Console()
+    captured_count = 0
+
+    def _on_turn(turn: CapturedTurn) -> None:
+        nonlocal captured_count
+        captured_count += 1
+        render_turn_summary(turn, console)
+
+    config = ProxyConfig(
+        upstream_url=upstream,
+        host="127.0.0.1",
+        port=0,
+        db_path=db,
+        session_id=session_id,
+        on_turn_captured=_on_turn,
+    )
+    rc = run_wrapped_command(command, config)
+    if captured_count > 0:
+        console.print(
+            f"[dim]Captured {captured_count} turn(s) in {db} (session={session_id}). "
+            f"Run:[/dim] toknix report {db} --session {session_id} -o xray.html"
+        )
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+@app.command("doctor")
+def doctor_cmd(
+    upstream: Annotated[
+        str,
+        typer.Option("--upstream", help="Upstream LLM base URL to probe."),
+    ],
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model name to include in the probe."),
+    ] = None,
+    provider: Annotated[
+        str,
+        typer.Option("--provider", help="Provider format: auto|ollama|openai|anthropic."),
+    ] = "auto",
+    prefix_tokens: Annotated[
+        int,
+        typer.Option("--prefix-tokens", help="Approximate probe prefix size in words/tokens."),
+    ] = 160,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Send a two-turn identical-prefix probe to verify live backend cache telemetry."""
+    result = run_doctor_probe(
+        upstream,
+        model=model,
+        provider=provider,
+        prefix_tokens=prefix_tokens,
+    )
+    if as_json:
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+        if not result.reachable:
+            raise typer.Exit(code=1)
+        return
+
+    console = Console()
+    t2_cached = (
+        str(result.turn2_telemetry.cached_tokens)
+        if result.turn2_telemetry is not None and result.turn2_telemetry.cached_tokens is not None
+        else "-"
+    )
+    t2_prompt = (
+        str(result.turn2_telemetry.prompt_tokens)
+        if result.turn2_telemetry is not None and result.turn2_telemetry.prompt_tokens is not None
+        else "-"
+    )
+    t2_load = (
+        f"{result.turn2_telemetry.load_duration_ms:.0f}ms"
+        if result.turn2_telemetry is not None
+        and result.turn2_telemetry.load_duration_ms is not None
+        else "-"
+    )
+    body = (
+        f"[bold]Upstream:[/bold]        {result.upstream_url} ({result.provider.value})\n"
+        f"[bold]Endpoint/Model:[/bold]  {result.endpoint} / {result.model}\n"
+        f"[bold]Reachable:[/bold]       {'yes' if result.reachable else 'no'}\n"
+        f"[bold]TTFT T1 -> T2:[/bold]   {_fmt_ms(result.turn1_ttft_ms)} -> "
+        f"{_fmt_ms(result.turn2_ttft_ms)} "
+        f"({f'{result.ttft_drop_pct:.1f}% drop' if result.ttft_drop_pct is not None else '-'})\n"
+        f"[bold]T2 Cache:[/bold]        cached={t2_cached} / prompt={t2_prompt} "
+        f"(load_duration={t2_load})\n"
+        f"[bold]Telemetry OK:[/bold]    {'yes' if result.cache_telemetry_present else 'no'} | "
+        f"[bold]Hit Observed:[/bold] {'yes' if result.cache_hit_observed else 'no'}\n\n"
+        + "\n".join(f"• {line}" for line in result.diagnostics)
+    )
+    border = "green" if result.cache_hit_observed else ("yellow" if result.reachable else "red")
+    console.print(Panel(body, title="toknix doctor", border_style=border))
+    if not result.reachable:
+        raise typer.Exit(code=1)
