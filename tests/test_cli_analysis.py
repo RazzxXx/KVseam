@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from toknix.cli.main import app as cli_app
@@ -126,3 +127,46 @@ def test_cli_gate_pass_on_stable_session(tmp_path: Path) -> None:
     )
     assert res_gate.exit_code == 0
     assert "GATE PASSED" in res_gate.output
+
+
+def test_cli_gate_github_summary_and_markdown_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "drift_ci.sqlite"
+    jsonl_file = tmp_path / "drift_ci.jsonl"
+    summary_file = tmp_path / "gh_summary.md"
+    md_out = tmp_path / "gate_report.md"
+    _record_pair(db_file, jsonl_file, drift=True)
+
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    res = runner.invoke(
+        cli_app,
+        [
+            "gate",
+            str(db_file),
+            "--min-prefix-reuse",
+            "0.85",
+            "--max-tool-drift",
+            "0",
+            "--github-summary",
+            "--markdown-out",
+            str(md_out),
+        ],
+    )
+    assert res.exit_code == 1
+    assert summary_file.exists()
+    assert md_out.exists()
+    summary_md = summary_file.read_text(encoding="utf-8")
+    assert "## Toknix KV-Cache Gate: FAIL" in summary_md
+    assert "What-If Rescued" in summary_md
+    assert "volatile_system_field" in summary_md
+
+    # When GITHUB_STEP_SUMMARY is absent, gate warns cleanly without crashing
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    res_no_env = runner.invoke(
+        cli_app,
+        ["gate", str(db_file), "--min-prefix-reuse", "0.0", "--github-summary"],
+    )
+    assert res_no_env.exit_code == 0
+    assert "GITHUB_STEP_SUMMARY is not set" in res_no_env.output

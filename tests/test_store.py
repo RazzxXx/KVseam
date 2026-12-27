@@ -52,6 +52,8 @@ def _make_turn(
             prompt_eval_duration_ms=4.25,
         ),
         proxy_error=proxy_error,
+        healed=True,
+        heal_actions=("sorted_tools",),
     )
 
 

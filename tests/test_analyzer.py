@@ -365,3 +365,98 @@ def test_compute_block_alignment_supports_block_sizes(block_size: int) -> None:
     assert al.block_size == block_size
     assert al.total_blocks >= al.reusable_blocks
     assert al.is_estimated is True
+
+
+def test_runner_options_drift_and_anthropic_section_order() -> None:
+    base_msgs = [
+        {"role": "system", "content": _pad("sys", 32)},
+        {"role": "user", "content": _pad("usr", 16)},
+    ]
+    ol1 = _turn(
+        1,
+        {"model": "qwen2.5:3b", "options": {"num_ctx": 4096}, "messages": base_msgs},
+        prompt_tokens=160,
+        cached_tokens=0,
+        load_duration_ms=10.0,
+    )
+    ol2 = _turn(
+        2,
+        {"model": "qwen2.5:3b", "options": {"num_ctx": 8192}, "messages": base_msgs},
+        prompt_tokens=160,
+        cached_tokens=0,
+        load_duration_ms=1200.0,
+    )
+    rep_ol = diff_turns(ol1, ol2, block_size=16)
+    assert rep_ol.root_causes == (RootCauseCode.RUNNER_OPTIONS_DRIFT,)
+    assert "num_ctx" in rep_ol.recommendation
+
+    # Healthy cache hit despite option change must NOT trigger false positive
+    ol3_hit = _turn(
+        3,
+        {"model": "qwen2.5:3b", "options": {"num_ctx": 8192}, "messages": base_msgs},
+        prompt_tokens=160,
+        cached_tokens=144,
+        load_duration_ms=1.0,
+    )
+    assert diff_turns(ol1, ol3_hit, block_size=16).root_causes == (RootCauseCode.NONE,)
+
+    # Anthropic: tools come before system in real cache prefix order
+    an1 = _turn(
+        1,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "cache_control": {"type": "ephemeral"},
+            "system": "System A",
+            "tools": [{"name": "t1", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+    )
+    an2 = _turn(
+        2,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "cache_control": {"type": "ephemeral"},
+            "system": "System B",
+            "tools": [{"name": "t2", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+    )
+    rep_an = diff_turns(an1, an2)
+    assert rep_an.alignment.culprit_section == "tools"
+
+    # Top-level Anthropic cache_control counts as caching opt-in
+    an_same1 = _turn(
+        1,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "cache_control": {"type": "ephemeral"},
+            "system": _pad("s", 120),
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+        prompt_tokens=2048,
+        cached_tokens=0,
+    )
+    an_same2 = _turn(
+        2,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "cache_control": {"type": "ephemeral"},
+            "system": _pad("s", 120),
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+        prompt_tokens=2048,
+        cached_tokens=0,
+    )
+    assert diff_turns(an_same1, an_same2).root_causes == (RootCauseCode.SERVER_EVICTION_SUSPECTED,)

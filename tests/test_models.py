@@ -569,3 +569,55 @@ def test_captured_turn_and_divergence_models_round_trip() -> None:
     )
     assert report.alignment.block_size == 16
     assert report.root_causes == (RootCauseCode.VOLATILE_SYSTEM_FIELD,)
+
+
+def test_anthropic_prefix_order_top_level_cache_control_and_runtime_options() -> None:
+    anth_payload = {
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 64,
+        "cache_control": {"type": "ephemeral"},
+        "tool_choice": {"type": "auto"},
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "output_config": {"effort": "high"},
+        "system": "System policy",
+        "tools": [{"name": "lookup", "description": "L", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    parsed = parse_request_payload(
+        json.dumps(anth_payload).encode("utf-8"),
+        endpoint="/v1/messages",
+    )
+    assert parsed.has_cache_control is True
+    lines = parsed.raw_prefix_bytes.decode("utf-8").splitlines()
+    assert lines[0].startswith("TOOL:")
+    assert lines[1].startswith("SYS:")
+    assert lines[2].startswith("MSG:")
+    opts = dict(parsed.runtime_options)
+    assert "tool_choice" in opts
+    assert "thinking" in opts
+    assert opts["output_config.effort"] == '"high"'
+
+    ollama_payload = {
+        "model": "qwen2.5:3b",
+        "keep_alive": "30m",
+        "options": {"num_ctx": 8192, "num_gpu": 1},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    ol = parse_request_payload(json.dumps(ollama_payload).encode("utf-8"), endpoint="/api/chat")
+    ol_opts = dict(ol.runtime_options)
+    assert ol_opts["options.num_ctx"] == "8192"
+    assert ol_opts["options.num_gpu"] == "1"
+    assert ol_opts["keep_alive"] == '"30m"'
+
+    oa_payload = {
+        "model": "gpt-4o-mini",
+        "tool_choice": "required",
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    oa = parse_request_payload(
+        json.dumps(oa_payload).encode("utf-8"), endpoint="/v1/chat/completions"
+    )
+    oa_opts = dict(oa.runtime_options)
+    assert oa_opts["tool_choice"] == '"required"'
+    assert "response_format_hash" in oa_opts
