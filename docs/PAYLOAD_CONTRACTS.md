@@ -14,6 +14,15 @@ MSG:{"content":<str>,"name":<str|null>,"role":<str>,"tool_call_id":<str|null>}
 
 Nota de fidelidad de wire en `TOOL:`: se serializa con `sort_keys=False` para que el reordenamiento de llaves dentro de un JSON Schema MCP se refleje como divergencia real en `raw_prefix_bytes` y `prefix_hash`. Además, cada `ToolSpec` (alias `ToolSnapshot`) conserva tanto `schema_hash` (hash normalizado con `sort_keys=True`) como `raw_schema_hash` (hash sensible al orden de llaves en el wire).
 
+Orden real por proveedor:
+- **Anthropic Messages (`/v1/messages`):** `TOOL: -> SYS: -> MSG:` (física real de prompt caching de Anthropic).
+- **OpenAI Chat / Responses / Ollama:** `SYS: -> TOOL: -> MSG:`.
+
+Opciones de ejecución monitoreadas en `runtime_options` (`RUNNER_OPTIONS_DRIFT`):
+- **Ollama:** `options.num_ctx`, `options.num_gpu`, `keep_alive`.
+- **Anthropic:** `tool_choice`, `thinking`, `effort`, `output_config.effort`.
+- **OpenAI:** `tool_choice`, `response_format_hash` (SHA-256 canónico).
+
 Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools` (en el mismo orden) y los mensajes previos, y únicamente agrega mensajes al final, `turn_n1.raw_prefix_bytes.startswith(turn_n.raw_prefix_bytes)` es `True` byte-a-byte.
 
 `prefix_hash` es el SHA-256 hex en minúsculas de `raw_prefix_bytes`.
@@ -71,7 +80,9 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
 - **Detección:** path termina en `/messages`.
 - **Request payload:**
   - `system_blocks`: `system` como string o lista de bloques (preservando `cache_control.type`, por ejemplo `"ephemeral"`).
+  - `has_cache_control`: `true` si existe `cache_control` en la raíz del payload (*automatic caching*), en `system`, en `tools` o en bloques de `messages`.
   - `tools`: arreglo `tools` con `name`, `description` e `input_schema` canonicalizado en `parameters_canonical_json`.
+  - Orden en `raw_prefix_bytes`: **`tools -> system -> messages`**.
   - `messages`: arreglo `messages` con `role` y `content` (string o lista ordenada de bloques `text`, `tool_use`, `tool_result`, etc.).
 - **Response / SSE events:**
   - TTFT útil en SSE: evento `content_block_delta` con `delta.text`, `delta.partial_json` o `delta.thinking` no vacíos.

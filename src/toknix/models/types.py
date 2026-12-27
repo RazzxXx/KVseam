@@ -38,6 +38,7 @@ class RootCauseCode(StrEnum):
     HISTORY_PREFIX_SHIFT = "history_prefix_shift"
     INTERLEAVED_REQUEST_EVICTION = "interleaved_request_eviction"
     MODEL_UNLOADED_EVICTION = "model_unloaded_eviction"
+    RUNNER_OPTIONS_DRIFT = "runner_options_drift"
     SERVER_EVICTION_SUSPECTED = "server_eviction_suspected"
     NONE = "none"
 
@@ -173,6 +174,8 @@ class NormalizedPayload:
     raw_prefix_bytes: bytes
     prefix_hash: str
     parse_warnings: tuple[str, ...] = ()
+    runtime_options: tuple[tuple[str, str], ...] = ()
+    has_cache_control: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,12 +187,18 @@ class NormalizedPayload:
             "raw_prefix_b64": base64.b64encode(self.raw_prefix_bytes).decode("ascii"),
             "prefix_hash": self.prefix_hash,
             "parse_warnings": list(self.parse_warnings),
+            "runtime_options": dict(self.runtime_options),
+            "has_cache_control": self.has_cache_control,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NormalizedPayload:
         raw_b64 = data.get("raw_prefix_b64", "")
         raw_bytes = base64.b64decode(raw_b64.encode("ascii")) if raw_b64 else b""
+        opts_raw = data.get("runtime_options")
+        runtime_options: tuple[tuple[str, str], ...] = ()
+        if isinstance(opts_raw, dict):
+            runtime_options = tuple(sorted((str(k), str(v)) for k, v in opts_raw.items()))
         return cls(
             provider=ProviderFormat(str(data.get("provider", ProviderFormat.UNKNOWN.value))),
             model=str(data.get("model", "")),
@@ -199,6 +208,8 @@ class NormalizedPayload:
             raw_prefix_bytes=raw_bytes,
             prefix_hash=str(data.get("prefix_hash", "")),
             parse_warnings=tuple(str(w) for w in data.get("parse_warnings", ())),
+            runtime_options=runtime_options,
+            has_cache_control=bool(data.get("has_cache_control", False)),
         )
 
 
@@ -280,6 +291,8 @@ class CapturedTurn:
     normalized_payload: NormalizedPayload | None
     telemetry: CacheTelemetry
     proxy_error: str | None = None
+    healed: bool = False
+    heal_actions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         norm_dict = None if self.normalized_payload is None else self.normalized_payload.to_dict()
@@ -299,6 +312,8 @@ class CapturedTurn:
             "normalized_payload": norm_dict,
             "telemetry": self.telemetry.to_dict(),
             "proxy_error": self.proxy_error,
+            "healed": self.healed,
+            "heal_actions": list(self.heal_actions),
         }
 
     @classmethod
@@ -312,6 +327,12 @@ class CapturedTurn:
             else CacheTelemetry()
         )
         proxy_error = data.get("proxy_error")
+        heal_actions_raw = data.get("heal_actions", ())
+        heal_actions = (
+            tuple(str(a) for a in heal_actions_raw)
+            if isinstance(heal_actions_raw, (list, tuple))
+            else ()
+        )
         return cls(
             turn_id=str(data["turn_id"]),
             session_id=str(data["session_id"]),
@@ -328,6 +349,8 @@ class CapturedTurn:
             normalized_payload=normalized,
             telemetry=telemetry,
             proxy_error=None if proxy_error is None else str(proxy_error),
+            healed=bool(data.get("healed", False)),
+            heal_actions=heal_actions,
         )
 
 

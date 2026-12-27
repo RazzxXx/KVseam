@@ -373,55 +373,114 @@ def _parse_anthropic_messages(
     return system_blocks, tools, messages
 
 
+def _extract_runtime_options(
+    data: dict[str, Any],
+    provider: ProviderFormat,
+) -> tuple[tuple[str, str], ...]:
+    opts: dict[str, str] = {}
+    if provider is ProviderFormat.OLLAMA_CHAT:
+        raw_options = data.get("options")
+        if isinstance(raw_options, dict):
+            if raw_options.get("num_ctx") is not None:
+                opts["options.num_ctx"] = canonical_json(raw_options["num_ctx"])
+            if raw_options.get("num_gpu") is not None:
+                opts["options.num_gpu"] = canonical_json(raw_options["num_gpu"])
+        if data.get("keep_alive") is not None:
+            opts["keep_alive"] = canonical_json(data["keep_alive"])
+    elif provider is ProviderFormat.ANTHROPIC_MESSAGES:
+        if data.get("tool_choice") is not None:
+            opts["tool_choice"] = canonical_json(data["tool_choice"])
+        if data.get("thinking") is not None:
+            opts["thinking"] = canonical_json(data["thinking"])
+        if data.get("effort") is not None:
+            opts["effort"] = canonical_json(data["effort"])
+        out_cfg = data.get("output_config")
+        if isinstance(out_cfg, dict) and out_cfg.get("effort") is not None:
+            opts["output_config.effort"] = canonical_json(out_cfg["effort"])
+    elif provider in (ProviderFormat.OPENAI_CHAT, ProviderFormat.OPENAI_RESPONSES):
+        if data.get("tool_choice") is not None:
+            opts["tool_choice"] = canonical_json(data["tool_choice"])
+        if data.get("response_format") is not None:
+            opts["response_format_hash"] = sha256_hex(canonical_json(data["response_format"]))
+    return tuple(sorted(opts.items()))
+
+
+def _detect_cache_control(data: dict[str, Any], system_blocks: tuple[SystemBlock, ...]) -> bool:
+    if data.get("cache_control") is not None:
+        return True
+    if any(block.cache_control for block in system_blocks):
+        return True
+    raw_tools = data.get("tools")
+    if isinstance(raw_tools, list) and any(
+        isinstance(t, dict) and t.get("cache_control") is not None for t in raw_tools
+    ):
+        return True
+    raw_messages = data.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("cache_control") is not None:
+                return True
+            content = msg.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("cache_control") is not None for part in content
+            ):
+                return True
+    return False
+
+
 def build_raw_prefix_bytes(
     system_blocks: tuple[SystemBlock, ...] | list[SystemBlock],
     tools: tuple[ToolSpec, ...] | list[ToolSpec],
     messages: tuple[NormalizedMessage, ...] | list[NormalizedMessage],
+    *,
+    provider: ProviderFormat = ProviderFormat.UNKNOWN,
 ) -> bytes:
     """Serialize normalized components in strict KV-cache prefix order.
 
-    Appending new messages without altering system blocks, tools, or earlier
-    messages preserves ``raw_prefix_bytes`` as an exact byte prefix.
+    Anthropic builds prefixes as ``tools -> system -> messages``. All other
+    supported providers serialize as ``system -> tools -> messages``.
     """
-    lines: list[str] = []
-    for block in system_blocks:
-        lines.append(
-            "SYS:"
-            + canonical_json(
-                {
-                    "cache_control": block.cache_control,
-                    "text": block.text,
-                }
-            )
-            + "\n"
+    sys_lines = [
+        "SYS:"
+        + canonical_json(
+            {
+                "cache_control": block.cache_control,
+                "text": block.text,
+            }
         )
-    for tool in tools:
-        params_wire = tool.parameters_raw_json or tool.parameters_canonical_json
-        lines.append(
-            "TOOL:"
-            + wire_json(
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": params_wire,
-                }
-            )
-            + "\n"
+        + "\n"
+        for block in system_blocks
+    ]
+    tool_lines = [
+        "TOOL:"
+        + wire_json(
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters_raw_json or tool.parameters_canonical_json,
+            }
         )
-    for msg in messages:
-        lines.append(
-            "MSG:"
-            + canonical_json(
-                {
-                    "content": msg.content,
-                    "name": msg.name,
-                    "role": msg.role,
-                    "tool_call_id": msg.tool_call_id,
-                }
-            )
-            + "\n"
+        + "\n"
+        for tool in tools
+    ]
+    msg_lines = [
+        "MSG:"
+        + canonical_json(
+            {
+                "content": msg.content,
+                "name": msg.name,
+                "role": msg.role,
+                "tool_call_id": msg.tool_call_id,
+            }
         )
-    return "".join(lines).encode("utf-8")
+        + "\n"
+        for msg in messages
+    ]
+    if provider is ProviderFormat.ANTHROPIC_MESSAGES:
+        return "".join([*tool_lines, *sys_lines, *msg_lines]).encode("utf-8")
+    return "".join([*sys_lines, *tool_lines, *msg_lines]).encode("utf-8")
 
 
 def detect_provider(endpoint: str, payload: dict[str, Any] | None = None) -> ProviderFormat:
@@ -552,7 +611,14 @@ def parse_request_payload(
     sys_tuple = tuple(system_blocks)
     tools_tuple = tuple(tools)
     msgs_tuple = tuple(messages)
-    raw_prefix = build_raw_prefix_bytes(sys_tuple, tools_tuple, msgs_tuple)
+    raw_prefix = build_raw_prefix_bytes(
+        sys_tuple,
+        tools_tuple,
+        msgs_tuple,
+        provider=resolved_provider,
+    )
+    runtime_options = _extract_runtime_options(data, resolved_provider)
+    has_cache_control = _detect_cache_control(data, sys_tuple)
 
     return NormalizedPayload(
         provider=resolved_provider,
@@ -563,6 +629,8 @@ def parse_request_payload(
         raw_prefix_bytes=raw_prefix,
         prefix_hash=sha256_hex(raw_prefix),
         parse_warnings=tuple(warnings),
+        runtime_options=runtime_options,
+        has_cache_control=has_cache_control,
     )
 
 

@@ -21,7 +21,7 @@ from toknix.models import (
     canonical_json,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS turns (
     proxy_error TEXT,
     load_duration_ms REAL,
     prompt_eval_duration_ms REAL,
+    runtime_options_json TEXT,
+    healed INTEGER NOT NULL DEFAULT 0,
+    heal_actions_json TEXT,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     UNIQUE (session_id, seq_num)
 );
@@ -94,6 +97,8 @@ def _row_to_turn(row: sqlite3.Row) -> CapturedTurn:
             else float(row["prompt_eval_duration_ms"])
         ),
     )
+    heal_raw = row["heal_actions_json"]
+    heal_actions = tuple(str(a) for a in json.loads(heal_raw)) if heal_raw else ()
     return CapturedTurn(
         turn_id=str(row["turn_id"]),
         session_id=str(row["session_id"]),
@@ -110,6 +115,8 @@ def _row_to_turn(row: sqlite3.Row) -> CapturedTurn:
         normalized_payload=normalized,
         telemetry=telemetry,
         proxy_error=row["proxy_error"],
+        healed=bool(row["healed"]),
+        heal_actions=heal_actions,
     )
 
 
@@ -173,6 +180,14 @@ class SessionStore:
                     self._conn.execute("ALTER TABLE turns ADD COLUMN load_duration_ms REAL")
                 if "prompt_eval_duration_ms" not in existing_cols:
                     self._conn.execute("ALTER TABLE turns ADD COLUMN prompt_eval_duration_ms REAL")
+                if "runtime_options_json" not in existing_cols:
+                    self._conn.execute("ALTER TABLE turns ADD COLUMN runtime_options_json TEXT")
+                if "healed" not in existing_cols:
+                    self._conn.execute(
+                        "ALTER TABLE turns ADD COLUMN healed INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "heal_actions_json" not in existing_cols:
+                    self._conn.execute("ALTER TABLE turns ADD COLUMN heal_actions_json TEXT")
                 row = self._conn.execute(
                     "SELECT MAX(version) AS version FROM schema_version"
                 ).fetchone()
@@ -306,6 +321,14 @@ class SessionStore:
             norm = stored.normalized_payload
             prefix_hash = norm.prefix_hash if norm is not None else None
             norm_json = canonical_json(norm.to_dict()) if norm is not None else None
+            runtime_opts_json = (
+                canonical_json(dict(norm.runtime_options))
+                if norm is not None and norm.runtime_options
+                else None
+            )
+            heal_actions_json = (
+                canonical_json(list(stored.heal_actions)) if stored.heal_actions else None
+            )
             tel = stored.telemetry
 
             self._conn.execute(
@@ -315,8 +338,11 @@ class SessionStore:
                     ttft_ms, total_latency_ms, status_code, streamed, prefix_hash,
                     prompt_tokens, cached_tokens, cache_creation_tokens, completion_tokens,
                     token_count_mode, request_raw_json, normalized_payload_json,
-                    raw_usage_json, proxy_error, load_duration_ms, prompt_eval_duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_usage_json, proxy_error, load_duration_ms, prompt_eval_duration_ms,
+                    runtime_options_json, healed, heal_actions_json
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
                 (
                     stored.turn_id,
@@ -342,6 +368,9 @@ class SessionStore:
                     stored.proxy_error,
                     tel.load_duration_ms,
                     tel.prompt_eval_duration_ms,
+                    runtime_opts_json,
+                    1 if stored.healed else 0,
+                    heal_actions_json,
                 ),
             )
             return stored
