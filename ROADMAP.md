@@ -3,10 +3,10 @@
 Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
 
 ## Hito 1 — Modelos + SQLite Store
-- [ ] Definir modelos de dominio en `src/toknix/models.py` usando `stdlib` (`dataclasses`).
-- [ ] Implementar almacén local SQLite en `src/toknix/store/` con migración inicial mínima.
-- [ ] Tests unitarios de persistencia y lectura en `tests/`.
-- [ ] `./tools/gate.sh` en verde.
+- [x] Definir modelos de dominio en `src/toknix/models/` usando `stdlib` (`dataclasses`).
+- [x] Implementar almacén local SQLite en `src/toknix/store/` con migración inicial mínima.
+- [x] Tests unitarios de persistencia y lectura en `tests/`.
+- [x] `./tools/gate.sh` en verde.
 
 ## Hito 2 — Proxy Async Fail-Open + SSE Streaming + TTFT
 - [ ] Proxy HTTP/SSE async en `src/toknix/proxy/` (OpenAI Chat, Responses y Anthropic Messages según `docs/PAYLOAD_CONTRACTS.md`).
