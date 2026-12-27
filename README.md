@@ -6,35 +6,59 @@
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-Toknix sits transparently between your AI agent and **Ollama**, **llama.cpp**, **vLLM**, **OpenAI** (Chat Completions & Responses), or **Anthropic Messages**, pinpointing the exact byte, token, KV block, and schema field that broke your prefix cache — and proving how much prefill compute you rescue before spending a single API call.
+Toknix sits transparently between your AI agent and **4 major ecosystems** — **OpenAI** (Chat Completions, Responses & 2026 `prompt_cache_*` keys), **Anthropic Messages** (`tools -> system -> messages` order, `cache_control` breakpoints & `5m`/`1h` TTL), **Google Gemini** (`:generateContent` / `:streamGenerateContent` with `?key=` redaction), and **local runtimes** (**Ollama**, **llama.cpp** `cache_prompt`/`id_slot`, **vLLM**) — pinpointing the exact byte, token, KV block, and schema field that broke your prefix cache.
 
-**[Open the interactive KV-Block X-Ray demo](docs/demo/index.html)** *(self-contained HTML, 0 external assets)*
+**[Open the interactive KV-Block X-Ray demo](https://razzxxx.github.io/toknix/)** *(synthetic 7-turn demo trace in self-contained HTML, 0 external assets — also committed at [`docs/demo/index.html`](docs/demo/index.html))*
 
-## Quickstart (3 commands)
+## Installation
+
+Once the first release is published to PyPI:
+
+```bash
+uvx toknix --version
+# or
+pip install toknix
+```
+
+From source:
+
+```bash
+git clone https://github.com/RazzxXx/toknix.git
+cd toknix
+uv sync --frozen --extra dev --extra tokens
+```
+
+## Quickstart
 
 ```bash
 # 1. Probe live backend connectivity, cache telemetry, and TTFT drop
 toknix doctor --upstream http://127.0.0.1:11434 --model qwen2.5:3b --provider ollama
 
-# 2. Capture any agent without touching your shell (add --heal for safe opt-in normalization)
+# 2. Wrap any agent command without touching your shell (optional: --heal, --redact)
 toknix wrap --upstream http://127.0.0.1:11434 --db session.sqlite -- <your-agent-command>
 
-# 3. Open the self-contained interactive X-Ray report
+# 3. Watch live KPIs from a second terminal over SQLite WAL (non-blocking)
+toknix watch session.sqlite
+
+# 4. Run offline What-If + 5m vs 1h TTL simulation and generate an HTML X-Ray report
+toknix simulate session.sqlite
 toknix report session.sqlite -o xray.html
 ```
 
-Or run the transparent fail-open proxy directly:
+Or launch the standalone fail-open proxy with the live dashboard, opt-in auto-healing, and enterprise privacy mode:
 
 ```bash
-toknix proxy --upstream http://127.0.0.1:11434 --host 127.0.0.1 --port 8787 --db session.sqlite --heal
+toknix proxy --upstream https://api.anthropic.com --host 127.0.0.1 --port 8787 \
+  --db session.sqlite --live --heal --redact
 ```
 
 ## Why Toknix?
 
 - **Block-Boundary X-Ray:** Aligns prefixes at configurable KV block sizes (`16`, `32`, `64`) respecting each provider's real wire physics — including Anthropic's **`tools -> system -> messages`** ordering and top-level `cache_control`.
-- **Root-Cause Precision (not noise):** Distinguishes `volatile_system_field`, `system_prompt_swap`, `tool_order_drift`, `tool_schema_mutation` (including semantically identical JSON key reordering), `history_prefix_shift`, `interleaved_request_eviction` (title generators evicting your main cache), `model_unloaded_eviction` (Ollama `keep_alive`), `runner_options_drift` (`num_ctx`, `thinking`, `tool_choice`, `response_format`), and `server_eviction_suspected` with strict anti-false-positive filters.
-- **Offline What-If Simulator:** Quantifies rescued tokens and KV blocks from sorting `tools[]`, canonicalizing schema keys, and stabilizing volatile fields — 100% offline.
+- **Root-Cause Precision (not noise):** Classifies `volatile_system_field`, `system_prompt_swap`, `tool_order_drift`, `tool_schema_mutation` (including semantically identical JSON key reordering), `history_prefix_shift`, `interleaved_request_eviction` (with distinct `evicted_tokens` accounting and no duplicate `server_eviction_suspected`), `model_unloaded_eviction` (Ollama `keep_alive`), `runner_options_drift` (`num_ctx`, `cache_prompt`, `id_slot`, `prompt_cache_key`, `thinking`, `tool_choice`), `cache_ttl_expired`, `breakpoint_misconfigured`, and `server_eviction_suspected`.
+- **Offline What-If & TTL Simulator:** Quantifies rescued tokens and KV blocks from sorting `tools[]`, canonicalizing schema keys, and stabilizing volatile fields, plus **5m vs 1h TTL** break-even math with dated cloud pricing (`--input-price` override; local runtimes remain `$0 API cost`).
 - **Opt-In Safe `--heal`:** Fail-open proxy mode that deterministically sorts `tools[]` and canonicalizes schema keys while preserving `strict: true`, `mcp_toolset`, `defer_loading`, `input_examples`, and **Anthropic trailing `cache_control` breakpoints** (skipping unsafe sorts on multiple or mid-array breakpoints).
+- **Privacy Mode (`--redact`) & Live WAL Dashboard:** `--redact` strips prompt, message, and tool plaintext before writing to SQLite/JSONL while preserving SHA-256 hashes, volatile-pattern tags, and block metrics (and fails closed if redaction errors). `toknix proxy --live` and `toknix watch` render a Rich live dashboard without touching the wrapped agent's TUI.
 - **Metric Honesty:** Explicitly separates `backend_reported`, `exact_tiktoken` (OpenAI families only), and `estimated_char_heuristic` (`~4 chars/token`). Never invents `0` when a backend omits cache telemetry.
 
 ## Reproducible Benchmarks
@@ -55,7 +79,7 @@ Live `toknix doctor` probe (`--prefix-tokens 160`):
 | `tool_schema_key_mutation` | 80.5% | 792 / 863 | 287.9 ms | `tool_schema_mutation` (x1) | 58 tok (-> 96.6%) |
 | `history_compaction_shift` | 49.9% | 591 / 857 | 465.7 ms | `history_prefix_shift` (x1) | 0 tok |
 
-*Honesty note:* On `tool_schema_key_mutation`, Ollama 0.40.25's Go `json.Marshal` internally sorts map keys before prompt rendering so turn 2 still hit backend cache (`424/439`); raw-JSON serializers and non-canonical MCP servers suffer real invalidations. All block-boundary `Prefix Reuse` and `What-If Rescued` figures above are marked `ESTIMATED_CHAR_HEURISTIC` for `qwen2.5:3b`.
+*Honesty note:* The live demo hosted at [`razzxxx.github.io/toknix`](https://razzxxx.github.io/toknix/) uses a **synthetic 7-turn trace** to showcase cloud-style causes (`interleaved_request_eviction`, `cache_ttl_expired`, `5m vs 1h TTL` cost math) without publishing real prompts. On `tool_schema_key_mutation`, Ollama 0.40.25's Go `json.Marshal` internally sorts map keys before prompt rendering so turn 2 still hit backend cache (`424/439`); raw-JSON serializers and non-canonical MCP servers suffer real invalidations. All block-boundary `Prefix Reuse` and `What-If Rescued` figures above are marked `ESTIMATED_CHAR_HEURISTIC` for `qwen2.5:3b`.
 
 Run the deterministic 0-GPU reproduction suite anywhere:
 
@@ -88,18 +112,12 @@ jobs:
           --github-summary
 ```
 
-## Installation (development)
+## Governance, Security & Architecture
 
-```bash
-uv sync --frozen --extra dev --extra tokens
-./tools/gate.sh
-```
-
-## Governance & Architecture
-
+- [`SECURITY.md`](SECURITY.md) — Threat model, query-string/header redaction, `--redact`, and shared-slot advisory.
 - [`AGENTS.md`](AGENTS.md) — Core invariants and contributor workflow.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Strict acyclic layer graph enforced by `tools/check_arch.py`.
-- [`ROADMAP.md`](ROADMAP.md) — Milestones Hito 1–6.
+- [`ROADMAP.md`](ROADMAP.md) — Milestones Hito 1–10 (`v0.5.0`).
 - [`docs/PAYLOAD_CONTRACTS.md`](docs/PAYLOAD_CONTRACTS.md) — Provider wire contracts & cache telemetry semantics.
 - [`benchmarks/README.md`](benchmarks/README.md) — Reproducible benchmark protocol.
 

@@ -1,6 +1,6 @@
-# ROADMAP — MVP & v0.3.0
+# ROADMAP — MVP & v0.5.0
 
-Seis hitos completados para llevar `toknix` de arena a release público `v0.3.0`.
+Diez hitos completados para llevar `toknix` de arena a release `v0.5.0`.
 
 ## Hito 1 — Modelos + SQLite Store
 - [x] Definir modelos de dominio en `src/toknix/models/` usando `stdlib` (`dataclasses`).
@@ -49,3 +49,14 @@ Seis hitos completados para llevar `toknix` de arena a release público `v0.3.0`
 - [x] `CACHE_TTL_EXPIRED`, `BREAKPOINT_MISCONFIGURED`, `evicted_tokens` y deduplicación sin `SERVER_EVICTION_SUSPECTED` redundante.
 - [x] `pricing.py` fechado y simulador económico + TTL `5m` vs `1h` (sin inventar USD en local).
 - [x] Integración en `analyze`, `diff`, `simulate`, `report` HTML, `gate` Markdown y `./tools/gate.sh` en verde.
+
+## Hito 9 — Dashboard en Vivo (`proxy --live` + `toknix watch`) y Privacidad (`--redact` + `SECURITY.md`) (`v0.5.0`)
+- [x] Modo `--redact` sin texto plano en disco (`.sqlite`, `.sqlite-wal`, `.jsonl`), fail-closed ante errores de redacción (`SCHEMA_VERSION = 5`).
+- [x] Dashboard Rich en vivo (`src/toknix/report/live.py`), `toknix proxy --live` con fallback non-TTY y `toknix watch` sobre SQLite WAL.
+- [x] `SECURITY.md` con modelo de amenazas, manejo de credenciales y aviso de timing side-channel en slots compartidos (`llama.cpp`).
+- [x] Tests de redacción en bytes crudos, live dashboard y `./tools/gate.sh` en verde.
+
+## Hito 10 — Empaque Nivel Referente (`v0.5.0`)
+- [x] Metadata completa para PyPI en `pyproject.toml` y workflow seguro de 2 jobs en `.github/workflows/publish.yml` (Trusted Publishing).
+- [x] Demo insignia sintética de 7 turnos en `docs/demo/index.html` (0 URLs externas, < 35 KiB, `evicted_tokens`, `cache_ttl_expired`, TTL 5m vs 1h).
+- [x] `README.md` y `ROADMAP.md` actualizados y versión `0.5.0` verificada con `./tools/gate.sh` y `uv build --no-sources`.
