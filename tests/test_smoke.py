@@ -9,7 +9,7 @@ runner = CliRunner()
 
 
 def test_import_and_version() -> None:
-    assert toknix.__version__ == "0.1.0-dev"
+    assert toknix.__version__ == "0.3.0"
 
 
 def test_cli_version() -> None:
