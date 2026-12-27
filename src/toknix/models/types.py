@@ -41,8 +41,13 @@ class RootCauseCode(StrEnum):
 
 
 def canonical_json(obj: Any) -> str:
-    """Serialize *obj* to deterministic compact JSON."""
+    """Serialize *obj* to deterministic compact JSON (keys sorted)."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def wire_json(obj: Any) -> str:
+    """Serialize *obj* to compact JSON preserving wire key order."""
+    return json.dumps(obj, sort_keys=False, separators=(",", ":"), ensure_ascii=False)
 
 
 def sha256_hex(data: bytes | str) -> str:
@@ -80,13 +85,15 @@ class SystemBlock:
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
-    """Normalized tool definition preserving declaration order."""
+    """Normalized tool definition preserving declaration order and wire key order."""
 
     name: str
     index: int
     description: str
     parameters_canonical_json: str
     schema_hash: str
+    parameters_raw_json: str = ""
+    raw_schema_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,17 +102,28 @@ class ToolSpec:
             "description": self.description,
             "parameters_canonical_json": self.parameters_canonical_json,
             "schema_hash": self.schema_hash,
+            "parameters_raw_json": self.parameters_raw_json,
+            "raw_schema_hash": self.raw_schema_hash,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ToolSpec:
+        params_canonical = str(data.get("parameters_canonical_json", "{}"))
+        schema_hash = str(data.get("schema_hash", ""))
+        params_raw = str(data.get("parameters_raw_json") or params_canonical)
+        raw_schema_hash = str(data.get("raw_schema_hash") or schema_hash)
         return cls(
             name=str(data["name"]),
             index=int(data["index"]),
             description=str(data.get("description", "")),
-            parameters_canonical_json=str(data.get("parameters_canonical_json", "{}")),
-            schema_hash=str(data.get("schema_hash", "")),
+            parameters_canonical_json=params_canonical,
+            schema_hash=schema_hash,
+            parameters_raw_json=params_raw,
+            raw_schema_hash=raw_schema_hash,
         )
+
+
+ToolSnapshot = ToolSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +222,8 @@ class CacheTelemetry:
     completion_tokens: int | None = None
     token_count_mode: TokenCountMode = TokenCountMode.ESTIMATED_CHAR_HEURISTIC
     raw_usage_json: str | None = None
+    load_duration_ms: float | None = None
+    prompt_eval_duration_ms: float | None = None
 
     @property
     def cache_hit_ratio(self) -> float | None:
@@ -219,6 +239,8 @@ class CacheTelemetry:
             "completion_tokens": self.completion_tokens,
             "token_count_mode": self.token_count_mode.value,
             "raw_usage_json": self.raw_usage_json,
+            "load_duration_ms": self.load_duration_ms,
+            "prompt_eval_duration_ms": self.prompt_eval_duration_ms,
         }
 
     @classmethod
@@ -232,6 +254,8 @@ class CacheTelemetry:
             completion_tokens=_opt_int(data.get("completion_tokens")),
             token_count_mode=TokenCountMode(str(mode_raw)),
             raw_usage_json=None if raw_usage is None else str(raw_usage),
+            load_duration_ms=_opt_float(data.get("load_duration_ms")),
+            prompt_eval_duration_ms=_opt_float(data.get("prompt_eval_duration_ms")),
         )
 
 
@@ -356,7 +380,9 @@ __all__ = [
     "SessionInfo",
     "SystemBlock",
     "TokenCountMode",
+    "ToolSnapshot",
     "ToolSpec",
     "canonical_json",
     "sha256_hex",
+    "wire_json",
 ]

@@ -25,9 +25,11 @@ from toknix.models.types import (
     SessionInfo,
     SystemBlock,
     TokenCountMode,
+    ToolSnapshot,
     ToolSpec,
     canonical_json,
     sha256_hex,
+    wire_json,
 )
 
 __all__ = [
@@ -44,6 +46,7 @@ __all__ = [
     "SystemBlock",
     "TokenCountMode",
     "TokenCountResult",
+    "ToolSnapshot",
     "ToolSpec",
     "build_raw_prefix_bytes",
     "canonical_json",
@@ -54,4 +57,5 @@ __all__ = [
     "is_tiktoken_exact_model",
     "parse_request_payload",
     "sha256_hex",
+    "wire_json",
 ]

@@ -21,7 +21,7 @@ from toknix.models import (
     canonical_json,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS turns (
     normalized_payload_json TEXT,
     raw_usage_json TEXT,
     proxy_error TEXT,
+    load_duration_ms REAL,
+    prompt_eval_duration_ms REAL,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     UNIQUE (session_id, seq_num)
 );
@@ -83,6 +85,14 @@ def _row_to_turn(row: sqlite3.Row) -> CapturedTurn:
         completion_tokens=row["completion_tokens"],
         token_count_mode=TokenCountMode(str(row["token_count_mode"])),
         raw_usage_json=row["raw_usage_json"],
+        load_duration_ms=(
+            None if row["load_duration_ms"] is None else float(row["load_duration_ms"])
+        ),
+        prompt_eval_duration_ms=(
+            None
+            if row["prompt_eval_duration_ms"] is None
+            else float(row["prompt_eval_duration_ms"])
+        ),
     )
     return CapturedTurn(
         turn_id=str(row["turn_id"]),
@@ -155,6 +165,14 @@ class SessionStore:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(_SCHEMA_SQL)
             with self._conn:
+                existing_cols = {
+                    str(col_row[1])
+                    for col_row in self._conn.execute("PRAGMA table_info('turns')").fetchall()
+                }
+                if "load_duration_ms" not in existing_cols:
+                    self._conn.execute("ALTER TABLE turns ADD COLUMN load_duration_ms REAL")
+                if "prompt_eval_duration_ms" not in existing_cols:
+                    self._conn.execute("ALTER TABLE turns ADD COLUMN prompt_eval_duration_ms REAL")
                 row = self._conn.execute(
                     "SELECT MAX(version) AS version FROM schema_version"
                 ).fetchone()
@@ -297,8 +315,8 @@ class SessionStore:
                     ttft_ms, total_latency_ms, status_code, streamed, prefix_hash,
                     prompt_tokens, cached_tokens, cache_creation_tokens, completion_tokens,
                     token_count_mode, request_raw_json, normalized_payload_json,
-                    raw_usage_json, proxy_error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_usage_json, proxy_error, load_duration_ms, prompt_eval_duration_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     stored.turn_id,
@@ -322,6 +340,8 @@ class SessionStore:
                     norm_json,
                     tel.raw_usage_json,
                     stored.proxy_error,
+                    tel.load_duration_ms,
+                    tel.prompt_eval_duration_ms,
                 ),
             )
             return stored

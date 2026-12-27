@@ -4,13 +4,15 @@ Contratos exactos de request, response y streaming SSE/NDJSON soportados por `to
 
 ## Formato Canónico de Prefijo (`raw_prefix_bytes`)
 
-`parse_request_payload()` construye `raw_prefix_bytes` en orden estricto de prefijo KV-cache (UTF-8, líneas terminadas en `\n`, JSON compacto con `sort_keys=True, separators=(",", ":"), ensure_ascii=False`):
+`parse_request_payload()` construye `raw_prefix_bytes` en orden estricto de prefijo KV-cache (UTF-8, líneas terminadas en `\n`, JSON compacto con `separators=(",", ":"), ensure_ascii=False`):
 
 ```text
 SYS:{"cache_control":<str|null>,"text":<str>}
-TOOL:{"description":<str>,"name":<str>,"parameters":<canonical-json-str>}
+TOOL:{"name":<str>,"description":<str>,"parameters":<wire-order-json-str>}
 MSG:{"content":<str>,"name":<str|null>,"role":<str>,"tool_call_id":<str|null>}
 ```
+
+Nota de fidelidad de wire en `TOOL:`: se serializa con `sort_keys=False` para que el reordenamiento de llaves dentro de un JSON Schema MCP se refleje como divergencia real en `raw_prefix_bytes` y `prefix_hash`. Además, cada `ToolSpec` (alias `ToolSnapshot`) conserva tanto `schema_hash` (hash normalizado con `sort_keys=True`) como `raw_schema_hash` (hash sensible al orden de llaves en el wire).
 
 Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools` (en el mismo orden) y los mensajes previos, y únicamente agrega mensajes al final, `turn_n1.raw_prefix_bytes.startswith(turn_n.raw_prefix_bytes)` es `True` byte-a-byte.
 
@@ -36,11 +38,13 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
   - Se ignoran líneas vacías, comentarios `:` y `data: [DONE]`.
 - **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
   - `usage.prompt_tokens` -> `prompt_tokens`
-  - `usage.prompt_tokens_details.cached_tokens` -> `cached_tokens`
+  - `usage.prompt_tokens_details.cached_tokens` -> `cached_tokens` (OpenAI Chat / vLLM)
+  - `usage.input_tokens_details.cached_tokens` -> `cached_tokens` (fallback Responses)
+  - `usage.prompt_cache_hit_tokens` -> `cached_tokens` (DeepSeek)
   - `usage.completion_tokens` -> `completion_tokens`
   - Compatibilidad `llama.cpp` (`timings`):
-    - `timings.cache_n` -> `cached_tokens` (si `usage.prompt_tokens_details.cached_tokens` no está presente)
-    - `timings.cache_n + timings.prompt_n` -> `prompt_tokens` (si `usage.prompt_tokens` no está presente)
+    - `timings.cache_n` -> `cached_tokens` (si `usage` no reportó caché)
+    - `timings.prompt_n` **excluye** `timings.cache_n`: si `usage.prompt_tokens` no está presente, se calcula `prompt_tokens = timings.prompt_n + timings.cache_n`
     - `timings.predicted_n` -> `completion_tokens` (si `usage.completion_tokens` no está presente)
 
 ---
@@ -57,7 +61,7 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
   - Telemetría leída de `response.usage` en `response.completed` o `usage` en respuesta JSON.
 - **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
   - `usage.input_tokens` -> `prompt_tokens`
-  - `usage.input_tokens_details.cached_tokens` -> `cached_tokens`
+  - `usage.input_tokens_details.cached_tokens` -> `cached_tokens` (también acepta `usage.prompt_tokens_details.cached_tokens` y `usage.prompt_cache_hit_tokens`)
   - `usage.output_tokens` -> `completion_tokens`
 
 ---
@@ -91,6 +95,8 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
   - Streaming línea a línea JSON (sin prefijo `data:`).
   - TTFT útil: primer objeto con `message.content`, `message.tool_calls` o `response` no vacíos.
 - **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
-  - `prompt_eval_count` -> `prompt_tokens`
+  - `prompt_eval_count` -> `prompt_tokens` (ya incluye el total del prompt)
+  - `prompt_eval_cached_count` -> `cached_tokens` (fallback a `timings.cache_n` solo si no está presente; si ninguno se reporta, permanece `null` y nunca se inventa `0`)
   - `eval_count` -> `completion_tokens`
-  - `timings.cache_n` -> `cached_tokens` únicamente si está presente (nunca se inventa `0`).
+  - `load_duration` (ns) -> `load_duration_ms = load_duration / 1e6` (para detectar descargas del modelo por `keep_alive`)
+  - `prompt_eval_duration` (ns) -> `prompt_eval_duration_ms = prompt_eval_duration / 1e6`

@@ -94,6 +94,99 @@ def test_parse_openai_chat_request_and_prefix_invariant() -> None:
     assert p_swapped.prefix_hash != p1.prefix_hash
 
 
+def test_tool_schema_wire_key_order_preserved() -> None:
+    req_a = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp_query",
+                    "description": "Query",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"alpha": {"type": "string"}, "beta": {"type": "integer"}},
+                    },
+                },
+            }
+        ],
+    }
+    req_b = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp_query",
+                    "description": "Query",
+                    "parameters": {
+                        "properties": {"beta": {"type": "integer"}, "alpha": {"type": "string"}},
+                        "type": "object",
+                    },
+                },
+            }
+        ],
+    }
+    pa = parse_request_payload(json.dumps(req_a).encode("utf-8"), endpoint="/v1/chat/completions")
+    pb = parse_request_payload(json.dumps(req_b).encode("utf-8"), endpoint="/v1/chat/completions")
+
+    assert pa.tools[0].schema_hash == pb.tools[0].schema_hash
+    assert pa.tools[0].raw_schema_hash != pb.tools[0].raw_schema_hash
+    assert pa.raw_prefix_bytes != pb.raw_prefix_bytes
+    assert pa.prefix_hash != pb.prefix_hash
+
+
+def test_extract_ollama_cached_count_durations_and_deepseek() -> None:
+    # Native Ollama with prompt_eval_cached_count and nanosecond durations
+    ollama_cached_body = json.dumps(
+        {
+            "prompt_eval_count": 200,
+            "prompt_eval_cached_count": 160,
+            "eval_count": 12,
+            "load_duration": 1_250_000_000,
+            "prompt_eval_duration": 42_500_000,
+        }
+    ).encode("utf-8")
+    t_ol = extract_response_telemetry(ollama_cached_body, ProviderFormat.OLLAMA_CHAT)
+    assert t_ol is not None
+    assert t_ol.prompt_tokens == 200
+    assert t_ol.cached_tokens == 160
+    assert t_ol.completion_tokens == 12
+    assert t_ol.load_duration_ms == pytest.approx(1250.0)
+    assert t_ol.prompt_eval_duration_ms == pytest.approx(42.5)
+    assert t_ol.cache_hit_ratio == pytest.approx(0.8)
+
+    # Ollama NDJSON stream preserves durations and prompt_eval_cached_count
+    acc = SSETelemetryAccumulator(ProviderFormat.OLLAMA_CHAT)
+    acc.feed(
+        b'{"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":64,'
+        b'"eval_count":5,"load_duration":600000000,"prompt_eval_duration":15000000}\n'
+    )
+    t_ol_sse = acc.finalize()
+    assert t_ol_sse is not None
+    assert t_ol_sse.cached_tokens == 64
+    assert t_ol_sse.load_duration_ms == pytest.approx(600.0)
+    assert t_ol_sse.prompt_eval_duration_ms == pytest.approx(15.0)
+
+    # DeepSeek prompt_cache_hit_tokens
+    ds_body = json.dumps(
+        {
+            "usage": {
+                "prompt_tokens": 128,
+                "completion_tokens": 16,
+                "prompt_cache_hit_tokens": 96,
+            }
+        }
+    ).encode("utf-8")
+    t_ds = extract_response_telemetry(ds_body, ProviderFormat.OPENAI_CHAT)
+    assert t_ds is not None
+    assert t_ds.prompt_tokens == 128
+    assert t_ds.cached_tokens == 96
+    assert t_ds.completion_tokens == 16
+
+
 def test_parse_openai_responses_request() -> None:
     payload = {
         "model": "gpt-4.1",

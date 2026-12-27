@@ -48,6 +48,8 @@ def _make_turn(
             completion_tokens=8,
             token_count_mode=TokenCountMode.BACKEND_REPORTED,
             raw_usage_json='{"usage":{"prompt_tokens":32}}',
+            load_duration_ms=12.5,
+            prompt_eval_duration_ms=4.25,
         ),
         proxy_error=proxy_error,
     )

@@ -16,6 +16,7 @@ from toknix.models.types import (
     ToolSpec,
     canonical_json,
     sha256_hex,
+    wire_json,
 )
 
 _SYSTEM_ROLES = frozenset({"system", "developer"})
@@ -102,18 +103,47 @@ def _extract_system_blocks_from_value(value: Any, start_index: int) -> list[Syst
     return blocks
 
 
+def _as_non_neg_ms_from_ns(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    return float(value) / 1_000_000.0
+
+
+def _extract_cached_tokens_from_usage(usage: dict[str, Any]) -> int | None:
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        val = _as_non_neg_int(details.get("cached_tokens"))
+        if val is not None:
+            return val
+    input_details = usage.get("input_tokens_details")
+    if isinstance(input_details, dict):
+        val = _as_non_neg_int(input_details.get("cached_tokens"))
+        if val is not None:
+            return val
+    return _as_non_neg_int(usage.get("prompt_cache_hit_tokens"))
+
+
 def _make_tool_spec(
     index: int,
     name: str,
     description: str,
     parameters: Any,
 ) -> ToolSpec:
-    params_canonical = canonical_json(parameters if parameters is not None else {})
+    params_obj = parameters if parameters is not None else {}
+    params_canonical = canonical_json(params_obj)
+    params_raw = wire_json(params_obj)
     schema_payload = canonical_json(
         {
             "description": description,
             "name": name,
             "parameters": params_canonical,
+        }
+    )
+    raw_schema_payload = wire_json(
+        {
+            "name": name,
+            "description": description,
+            "parameters": params_raw,
         }
     )
     return ToolSpec(
@@ -122,6 +152,8 @@ def _make_tool_spec(
         description=description,
         parameters_canonical_json=params_canonical,
         schema_hash=sha256_hex(schema_payload),
+        parameters_raw_json=params_raw,
+        raw_schema_hash=sha256_hex(raw_schema_payload),
     )
 
 
@@ -364,13 +396,14 @@ def build_raw_prefix_bytes(
             + "\n"
         )
     for tool in tools:
+        params_wire = tool.parameters_raw_json or tool.parameters_canonical_json
         lines.append(
             "TOOL:"
-            + canonical_json(
+            + wire_json(
                 {
-                    "description": tool.description,
                     "name": tool.name,
-                    "parameters": tool.parameters_canonical_json,
+                    "description": tool.description,
+                    "parameters": params_wire,
                 }
             )
             + "\n"
@@ -546,9 +579,7 @@ def _extract_from_openai_chat_obj(data: dict[str, Any]) -> CacheTelemetry | None
         raw_parts["usage"] = usage
         prompt_tokens = _as_non_neg_int(usage.get("prompt_tokens"))
         completion_tokens = _as_non_neg_int(usage.get("completion_tokens"))
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict):
-            cached_tokens = _as_non_neg_int(details.get("cached_tokens"))
+        cached_tokens = _extract_cached_tokens_from_usage(usage)
 
     if timings is not None:
         raw_parts["timings"] = timings
@@ -586,10 +617,7 @@ def _extract_from_openai_responses_obj(data: dict[str, Any]) -> CacheTelemetry |
 
     prompt_tokens = _as_non_neg_int(usage.get("input_tokens"))
     completion_tokens = _as_non_neg_int(usage.get("output_tokens"))
-    cached_tokens: int | None = None
-    details = usage.get("input_tokens_details")
-    if isinstance(details, dict):
-        cached_tokens = _as_non_neg_int(details.get("cached_tokens"))
+    cached_tokens = _extract_cached_tokens_from_usage(usage)
     if prompt_tokens is None and cached_tokens is None and completion_tokens is None:
         return None
 
@@ -634,13 +662,21 @@ def _extract_from_anthropic_usage(usage: dict[str, Any]) -> CacheTelemetry | Non
 def _extract_from_ollama_obj(data: dict[str, Any]) -> CacheTelemetry | None:
     prompt_tokens = _as_non_neg_int(data.get("prompt_eval_count"))
     completion_tokens = _as_non_neg_int(data.get("eval_count"))
-    cached_tokens: int | None = None
+    cached_tokens = _as_non_neg_int(data.get("prompt_eval_cached_count"))
+    load_duration_ms = _as_non_neg_ms_from_ns(data.get("load_duration"))
+    prompt_eval_duration_ms = _as_non_neg_ms_from_ns(data.get("prompt_eval_duration"))
     raw_parts: dict[str, Any] = {}
 
     if prompt_tokens is not None:
         raw_parts["prompt_eval_count"] = prompt_tokens
+    if cached_tokens is not None:
+        raw_parts["prompt_eval_cached_count"] = cached_tokens
     if completion_tokens is not None:
         raw_parts["eval_count"] = completion_tokens
+    if load_duration_ms is not None:
+        raw_parts["load_duration"] = data.get("load_duration")
+    if prompt_eval_duration_ms is not None:
+        raw_parts["prompt_eval_duration"] = data.get("prompt_eval_duration")
 
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else None
     if timings is not None:
@@ -648,14 +684,20 @@ def _extract_from_ollama_obj(data: dict[str, Any]) -> CacheTelemetry | None:
         cache_n = _as_non_neg_int(timings.get("cache_n"))
         prompt_n = _as_non_neg_int(timings.get("prompt_n"))
         predicted_n = _as_non_neg_int(timings.get("predicted_n"))
-        if cache_n is not None:
+        if cached_tokens is None and cache_n is not None:
             cached_tokens = cache_n
         if prompt_tokens is None and (cache_n is not None or prompt_n is not None):
             prompt_tokens = (cache_n or 0) + (prompt_n or 0)
         if completion_tokens is None and predicted_n is not None:
             completion_tokens = predicted_n
 
-    if prompt_tokens is None and cached_tokens is None and completion_tokens is None:
+    if (
+        prompt_tokens is None
+        and cached_tokens is None
+        and completion_tokens is None
+        and load_duration_ms is None
+        and prompt_eval_duration_ms is None
+    ):
         return None
 
     return CacheTelemetry(
@@ -665,6 +707,8 @@ def _extract_from_ollama_obj(data: dict[str, Any]) -> CacheTelemetry | None:
         completion_tokens=completion_tokens,
         token_count_mode=TokenCountMode.BACKEND_REPORTED,
         raw_usage_json=canonical_json(raw_parts),
+        load_duration_ms=load_duration_ms,
+        prompt_eval_duration_ms=prompt_eval_duration_ms,
     )
 
 
@@ -722,6 +766,8 @@ class SSETelemetryAccumulator:
         self._cache_creation_tokens: int | None = None
         self._completion_tokens: int | None = None
         self._anthropic_input_tokens: int | None = None
+        self._load_duration_ms: float | None = None
+        self._prompt_eval_duration_ms: float | None = None
         self._raw_events: dict[str, Any] = {}
 
     def feed(self, chunk: bytes) -> bool:
@@ -772,6 +818,8 @@ class SSETelemetryAccumulator:
             completion_tokens=self._completion_tokens,
             token_count_mode=TokenCountMode.BACKEND_REPORTED,
             raw_usage_json=canonical_json(self._raw_events) if self._raw_events else None,
+            load_duration_ms=self._load_duration_ms,
+            prompt_eval_duration_ms=self._prompt_eval_duration_ms,
         )
 
     def _process_line(self, line: str) -> bool:
@@ -888,6 +936,10 @@ class SSETelemetryAccumulator:
             self._cache_creation_tokens = extracted.cache_creation_tokens
         if extracted.completion_tokens is not None:
             self._completion_tokens = extracted.completion_tokens
+        if extracted.load_duration_ms is not None:
+            self._load_duration_ms = extracted.load_duration_ms
+        if extracted.prompt_eval_duration_ms is not None:
+            self._prompt_eval_duration_ms = extracted.prompt_eval_duration_ms
         if extracted.raw_usage_json is not None:
             self._raw_events[key] = json.loads(extracted.raw_usage_json)
 
