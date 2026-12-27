@@ -15,6 +15,7 @@ from toknix.models.tokenizer import (
 )
 from toknix.models.types import (
     BlockAlignment,
+    CacheBreakpoint,
     CacheTelemetry,
     CapturedTurn,
     DivergenceReport,
@@ -34,6 +35,7 @@ from toknix.models.types import (
 
 __all__ = [
     "BlockAlignment",
+    "CacheBreakpoint",
     "CacheTelemetry",
     "CapturedTurn",
     "DivergenceReport",

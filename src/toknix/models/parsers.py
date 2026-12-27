@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from typing import Any
 
 from toknix.models.types import (
+    CacheBreakpoint,
     CacheTelemetry,
     NormalizedMessage,
     NormalizedPayload,
@@ -20,6 +22,7 @@ from toknix.models.types import (
 )
 
 _SYSTEM_ROLES = frozenset({"system", "developer"})
+_GEMINI_MODEL_RE = re.compile(r"/models/([^/:?#]+):(?:stream)?generatecontent\b", re.IGNORECASE)
 _RESPONSES_CONTENT_EVENTS = frozenset(
     {
         "response.output_text.delta",
@@ -373,6 +376,159 @@ def _parse_anthropic_messages(
     return system_blocks, tools, messages
 
 
+def _extract_gemini_model_from_endpoint(endpoint: str) -> str:
+    match = _GEMINI_MODEL_RE.search(endpoint.split("?", 1)[0])
+    return match.group(1) if match else ""
+
+
+def _parse_gemini_generate(
+    data: dict[str, Any],
+) -> tuple[list[SystemBlock], list[ToolSpec], list[NormalizedMessage]]:
+    system_blocks: list[SystemBlock] = []
+    sys_inst = data.get("systemInstruction")
+    if sys_inst is None:
+        sys_inst = data.get("system_instruction")
+    if isinstance(sys_inst, str):
+        system_blocks.extend(_extract_system_blocks_from_value(sys_inst, 0))
+    elif isinstance(sys_inst, dict):
+        parts = sys_inst.get("parts")
+        if isinstance(parts, list):
+            texts: list[str] = []
+            for part in parts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                else:
+                    texts.append(canonical_json(part))
+            system_blocks.extend(_extract_system_blocks_from_value(texts, 0))
+        elif isinstance(sys_inst.get("text"), str):
+            system_blocks.extend(_extract_system_blocks_from_value(sys_inst["text"], 0))
+        else:
+            system_blocks.extend(_extract_system_blocks_from_value(sys_inst, 0))
+
+    tools: list[ToolSpec] = []
+    raw_tools = data.get("tools")
+    if isinstance(raw_tools, list):
+        for entry in raw_tools:
+            if not isinstance(entry, dict):
+                continue
+            decls = entry.get("functionDeclarations")
+            if decls is None:
+                decls = entry.get("function_declarations")
+            if isinstance(decls, list):
+                for decl in decls:
+                    if not isinstance(decl, dict):
+                        continue
+                    name = str(decl.get("name", ""))
+                    desc = str(decl.get("description", ""))
+                    params = decl.get("parameters")
+                    if params is None:
+                        params = decl.get("parametersJsonSchema", {})
+                    tools.append(_make_tool_spec(len(tools), name, desc, params))
+            else:
+                builtin_name = next(iter(entry.keys()), "builtin_tool")
+                tools.append(_make_tool_spec(len(tools), str(builtin_name), "", entry))
+
+    messages: list[NormalizedMessage] = []
+    raw_contents = data.get("contents")
+    if isinstance(raw_contents, list):
+        for item in raw_contents:
+            if not isinstance(item, dict):
+                messages.append(_make_message(len(messages), "user", _content_to_text(item)))
+                continue
+            role = str(item.get("role", "user"))
+            parts = item.get("parts")
+            if isinstance(parts, list):
+                if (
+                    len(parts) == 1
+                    and isinstance(parts[0], dict)
+                    and "text" in parts[0]
+                    and len(parts[0]) == 1
+                ):
+                    content = _content_to_text(parts[0]["text"])
+                else:
+                    content = canonical_json(parts)
+            else:
+                content = _content_to_text(item.get("content"))
+            messages.append(_make_message(len(messages), role, content))
+    return system_blocks, tools, messages
+
+
+def _breakpoint_from_cache_control(location: str, cc: Any) -> CacheBreakpoint | None:
+    if isinstance(cc, dict):
+        cache_type = str(cc.get("type", "ephemeral"))
+        ttl = str(cc.get("ttl", "5m"))
+        return CacheBreakpoint(location=location, cache_type=cache_type, ttl=ttl)
+    if isinstance(cc, str) and cc:
+        return CacheBreakpoint(location=location, cache_type=cc, ttl="5m")
+    return None
+
+
+def _extract_cache_breakpoints(
+    data: dict[str, Any],
+    provider: ProviderFormat,
+) -> tuple[tuple[CacheBreakpoint, ...], int]:
+    if provider is not ProviderFormat.ANTHROPIC_MESSAGES:
+        return (), 0
+
+    breakpoints: list[CacheBreakpoint] = []
+    has_top_level = False
+    top_bp = _breakpoint_from_cache_control("top_level", data.get("cache_control"))
+    if top_bp is not None:
+        breakpoints.append(top_bp)
+        has_top_level = True
+
+    raw_tools = data.get("tools")
+    if isinstance(raw_tools, list):
+        for idx, tool in enumerate(raw_tools):
+            if isinstance(tool, dict):
+                bp = _breakpoint_from_cache_control(f"tools[{idx}]", tool.get("cache_control"))
+                if bp is not None:
+                    breakpoints.append(bp)
+
+    raw_system = data.get("system")
+    if isinstance(raw_system, list):
+        for idx, block in enumerate(raw_system):
+            if isinstance(block, dict):
+                bp = _breakpoint_from_cache_control(f"system[{idx}]", block.get("cache_control"))
+                if bp is not None:
+                    breakpoints.append(bp)
+
+    last_msg_bp_pos: tuple[int, int] | None = None
+    tool_result_positions: list[tuple[int, int]] = []
+    raw_messages = data.get("messages")
+    if isinstance(raw_messages, list):
+        for m_idx, msg in enumerate(raw_messages):
+            if not isinstance(msg, dict):
+                continue
+            msg_bp = _breakpoint_from_cache_control(f"messages[{m_idx}]", msg.get("cache_control"))
+            if msg_bp is not None:
+                breakpoints.append(msg_bp)
+                last_msg_bp_pos = (m_idx, 10**9)
+            content = msg.get("content")
+            if isinstance(content, list):
+                for p_idx, part in enumerate(content):
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "tool_result":
+                        tool_result_positions.append((m_idx, p_idx))
+                    part_bp = _breakpoint_from_cache_control(
+                        f"messages[{m_idx}].content[{p_idx}]",
+                        part.get("cache_control"),
+                    )
+                    if part_bp is not None:
+                        breakpoints.append(part_bp)
+                        last_msg_bp_pos = (m_idx, p_idx)
+
+    uncached_tool_results = 0
+    if not has_top_level and tool_result_positions:
+        if last_msg_bp_pos is None:
+            uncached_tool_results = len(tool_result_positions)
+        else:
+            uncached_tool_results = sum(1 for pos in tool_result_positions if pos > last_msg_bp_pos)
+
+    return tuple(breakpoints), uncached_tool_results
+
+
 def _extract_runtime_options(
     data: dict[str, Any],
     provider: ProviderFormat,
@@ -387,6 +543,10 @@ def _extract_runtime_options(
                 opts["options.num_gpu"] = canonical_json(raw_options["num_gpu"])
         if data.get("keep_alive") is not None:
             opts["keep_alive"] = canonical_json(data["keep_alive"])
+        if data.get("cache_prompt") is not None:
+            opts["cache_prompt"] = canonical_json(data["cache_prompt"])
+        if data.get("id_slot") is not None:
+            opts["id_slot"] = canonical_json(data["id_slot"])
     elif provider is ProviderFormat.ANTHROPIC_MESSAGES:
         if data.get("tool_choice") is not None:
             opts["tool_choice"] = canonical_json(data["tool_choice"])
@@ -402,6 +562,28 @@ def _extract_runtime_options(
             opts["tool_choice"] = canonical_json(data["tool_choice"])
         if data.get("response_format") is not None:
             opts["response_format_hash"] = sha256_hex(canonical_json(data["response_format"]))
+        if data.get("prompt_cache_key") is not None:
+            opts["prompt_cache_key"] = canonical_json(data["prompt_cache_key"])
+        if data.get("prompt_cache_retention") is not None:
+            opts["prompt_cache_retention"] = canonical_json(data["prompt_cache_retention"])
+        if data.get("prompt_cache_options") is not None:
+            opts["prompt_cache_options"] = canonical_json(data["prompt_cache_options"])
+        if data.get("cache_prompt") is not None:
+            opts["cache_prompt"] = canonical_json(data["cache_prompt"])
+        if data.get("id_slot") is not None:
+            opts["id_slot"] = canonical_json(data["id_slot"])
+    elif provider is ProviderFormat.GEMINI_GENERATE:
+        cached_content = data.get("cachedContent", data.get("cached_content"))
+        if cached_content is not None:
+            opts["cached_content"] = canonical_json(cached_content)
+        tool_config = data.get("toolConfig", data.get("tool_config"))
+        if tool_config is not None:
+            opts["tool_config"] = canonical_json(tool_config)
+    else:
+        if data.get("cache_prompt") is not None:
+            opts["cache_prompt"] = canonical_json(data["cache_prompt"])
+        if data.get("id_slot") is not None:
+            opts["id_slot"] = canonical_json(data["id_slot"])
     return tuple(sorted(opts.items()))
 
 
@@ -494,9 +676,14 @@ def detect_provider(endpoint: str, payload: dict[str, Any] | None = None) -> Pro
         return ProviderFormat.ANTHROPIC_MESSAGES
     if path.endswith("/api/chat"):
         return ProviderFormat.OLLAMA_CHAT
+    if path.endswith(":generatecontent") or path.endswith(":streamgeneratecontent"):
+        return ProviderFormat.GEMINI_GENERATE
 
     if not isinstance(payload, dict):
         return ProviderFormat.UNKNOWN
+
+    if "contents" in payload and "messages" not in payload:
+        return ProviderFormat.GEMINI_GENERATE
 
     raw_system = payload.get("system")
     has_anthropic_system = isinstance(raw_system, list) and any(
@@ -567,6 +754,8 @@ def parse_request_payload(
 
     resolved_provider = provider if provider is not None else detect_provider(endpoint, data)
     model = data["model"] if isinstance(data.get("model"), str) else ""
+    if not model and resolved_provider is ProviderFormat.GEMINI_GENERATE:
+        model = _extract_gemini_model_from_endpoint(endpoint)
     warnings: list[str] = []
 
     if resolved_provider is ProviderFormat.OPENAI_CHAT:
@@ -580,6 +769,8 @@ def parse_request_payload(
         system_blocks, tools, messages = _parse_openai_responses(data)
     elif resolved_provider is ProviderFormat.ANTHROPIC_MESSAGES:
         system_blocks, tools, messages = _parse_anthropic_messages(data)
+    elif resolved_provider is ProviderFormat.GEMINI_GENERATE:
+        system_blocks, tools, messages = _parse_gemini_generate(data)
     elif resolved_provider is ProviderFormat.OLLAMA_CHAT:
         system_blocks = (
             _extract_system_blocks_from_value(data["system"], 0)
@@ -619,6 +810,7 @@ def parse_request_payload(
     )
     runtime_options = _extract_runtime_options(data, resolved_provider)
     has_cache_control = _detect_cache_control(data, sys_tuple)
+    cache_breakpoints, uncached_tool_results = _extract_cache_breakpoints(data, resolved_provider)
 
     return NormalizedPayload(
         provider=resolved_provider,
@@ -631,6 +823,8 @@ def parse_request_payload(
         parse_warnings=tuple(warnings),
         runtime_options=runtime_options,
         has_cache_control=has_cache_control,
+        cache_breakpoints=cache_breakpoints,
+        uncached_trailing_tool_results=uncached_tool_results,
     )
 
 
@@ -780,6 +974,30 @@ def _extract_from_ollama_obj(data: dict[str, Any]) -> CacheTelemetry | None:
     )
 
 
+def _extract_from_gemini_obj(data: dict[str, Any]) -> CacheTelemetry | None:
+    usage = data.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = _as_non_neg_int(usage.get("promptTokenCount"))
+    cached_tokens = _as_non_neg_int(usage.get("cachedContentTokenCount"))
+    candidates_tokens = _as_non_neg_int(usage.get("candidatesTokenCount"))
+    thoughts_tokens = _as_non_neg_int(usage.get("thoughtsTokenCount"))
+    completion_tokens: int | None = None
+    if candidates_tokens is not None or thoughts_tokens is not None:
+        completion_tokens = (candidates_tokens or 0) + (thoughts_tokens or 0)
+
+    if prompt_tokens is None and cached_tokens is None and completion_tokens is None:
+        return None
+    return CacheTelemetry(
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        cache_creation_tokens=None,
+        completion_tokens=completion_tokens,
+        token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        raw_usage_json=canonical_json(usage),
+    )
+
+
 def extract_response_telemetry(body: bytes, provider: ProviderFormat) -> CacheTelemetry | None:
     """Extract backend-reported cache/token telemetry from a non-streaming JSON body."""
     if not body:
@@ -800,8 +1018,12 @@ def extract_response_telemetry(body: bytes, provider: ProviderFormat) -> CacheTe
         return _extract_from_anthropic_usage(usage) if isinstance(usage, dict) else None
     if provider is ProviderFormat.OLLAMA_CHAT:
         return _extract_from_ollama_obj(data)
+    if provider is ProviderFormat.GEMINI_GENERATE:
+        return _extract_from_gemini_obj(data)
 
     # UNKNOWN fallback: probe each known shape in order.
+    if isinstance(data.get("usageMetadata"), dict):
+        return _extract_from_gemini_obj(data)
     if isinstance(data.get("usage"), dict):
         usage = data["usage"]
         if any(k in usage for k in ("cache_read_input_tokens", "cache_creation_input_tokens")):
@@ -812,6 +1034,7 @@ def extract_response_telemetry(body: bytes, provider: ProviderFormat) -> CacheTe
         _extract_from_openai_chat_obj,
         _extract_from_ollama_obj,
         _extract_from_openai_responses_obj,
+        _extract_from_gemini_obj,
     ):
         result = extractor(data)
         if result is not None:
@@ -952,6 +1175,24 @@ class SSETelemetryAccumulator:
                 return True
             return bool(obj.get("response"))
 
+        if self._provider is ProviderFormat.GEMINI_GENERATE or (
+            self._provider is ProviderFormat.UNKNOWN and isinstance(obj.get("candidates"), list)
+        ):
+            candidates = obj.get("candidates")
+            if isinstance(candidates, list):
+                for cand in candidates:
+                    if not isinstance(cand, dict):
+                        continue
+                    content = cand.get("content")
+                    parts = content.get("parts") if isinstance(content, dict) else None
+                    if isinstance(parts, list):
+                        for part in parts:
+                            if isinstance(part, dict) and (
+                                part.get("text") or part.get("functionCall")
+                            ):
+                                return True
+            return False
+
         # OpenAI Chat (and UNKNOWN fallback).
         choices = obj.get("choices")
         if isinstance(choices, list):
@@ -1042,7 +1283,16 @@ class SSETelemetryAccumulator:
             self._apply_extracted("openai_chat", extracted)
             return
 
+        if self._provider is ProviderFormat.GEMINI_GENERATE:
+            extracted = _extract_from_gemini_obj(obj)
+            self._apply_extracted("gemini", extracted)
+            return
+
         # UNKNOWN fallback
+        if isinstance(obj.get("usageMetadata"), dict):
+            extracted = _extract_from_gemini_obj(obj)
+            self._apply_extracted("gemini", extracted)
+            return
         if effective_event == "message_start":
             msg = obj.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):

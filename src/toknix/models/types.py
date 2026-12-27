@@ -17,6 +17,7 @@ class ProviderFormat(StrEnum):
     OPENAI_RESPONSES = "openai_responses"
     ANTHROPIC_MESSAGES = "anthropic_messages"
     OLLAMA_CHAT = "ollama_chat"
+    GEMINI_GENERATE = "gemini_generate"
     UNKNOWN = "unknown"
 
 
@@ -163,6 +164,30 @@ class NormalizedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class CacheBreakpoint:
+    """Explicit prompt-cache breakpoint metadata (e.g. Anthropic cache_control)."""
+
+    location: str
+    cache_type: str = "ephemeral"
+    ttl: str = "5m"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "location": self.location,
+            "cache_type": self.cache_type,
+            "ttl": self.ttl,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CacheBreakpoint:
+        return cls(
+            location=str(data["location"]),
+            cache_type=str(data.get("cache_type", "ephemeral")),
+            ttl=str(data.get("ttl", "5m")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class NormalizedPayload:
     """Deterministic prefix-oriented representation of an LLM request payload."""
 
@@ -176,6 +201,8 @@ class NormalizedPayload:
     parse_warnings: tuple[str, ...] = ()
     runtime_options: tuple[tuple[str, str], ...] = ()
     has_cache_control: bool = False
+    cache_breakpoints: tuple[CacheBreakpoint, ...] = ()
+    uncached_trailing_tool_results: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -189,6 +216,8 @@ class NormalizedPayload:
             "parse_warnings": list(self.parse_warnings),
             "runtime_options": dict(self.runtime_options),
             "has_cache_control": self.has_cache_control,
+            "cache_breakpoints": [bp.to_dict() for bp in self.cache_breakpoints],
+            "uncached_trailing_tool_results": self.uncached_trailing_tool_results,
         }
 
     @classmethod
@@ -199,6 +228,12 @@ class NormalizedPayload:
         runtime_options: tuple[tuple[str, str], ...] = ()
         if isinstance(opts_raw, dict):
             runtime_options = tuple(sorted((str(k), str(v)) for k, v in opts_raw.items()))
+        bps_raw = data.get("cache_breakpoints", ())
+        cache_breakpoints = (
+            tuple(CacheBreakpoint.from_dict(bp) for bp in bps_raw if isinstance(bp, dict))
+            if isinstance(bps_raw, (list, tuple))
+            else ()
+        )
         return cls(
             provider=ProviderFormat(str(data.get("provider", ProviderFormat.UNKNOWN.value))),
             model=str(data.get("model", "")),
@@ -210,6 +245,8 @@ class NormalizedPayload:
             parse_warnings=tuple(str(w) for w in data.get("parse_warnings", ())),
             runtime_options=runtime_options,
             has_cache_control=bool(data.get("has_cache_control", False)),
+            cache_breakpoints=cache_breakpoints,
+            uncached_trailing_tool_results=int(data.get("uncached_trailing_tool_results", 0)),
         )
 
 
@@ -439,6 +476,7 @@ class SessionInfo:
 
 __all__ = [
     "BlockAlignment",
+    "CacheBreakpoint",
     "CacheTelemetry",
     "CapturedTurn",
     "DivergenceReport",
