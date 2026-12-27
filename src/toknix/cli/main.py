@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -10,9 +11,16 @@ import typer
 import uvicorn
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 
 from toknix import __version__
-from toknix.models import CapturedTurn
+from toknix.analyzer import (
+    analyze_session,
+    diff_turns,
+    load_session_turns,
+    simulate_what_if,
+)
+from toknix.models import CapturedTurn, RootCauseCode
 from toknix.proxy import ProxyConfig, create_proxy_app
 
 app = typer.Typer(
@@ -115,3 +123,228 @@ def proxy_cmd(
     render_proxy_banner(config, console)
     proxy_app = create_proxy_app(config)
     uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+
+
+def _fmt_pct(value: float | None) -> str:
+    return f"{value * 100:.1f}%" if value is not None else "-"
+
+
+def _fmt_ms(value: float | None) -> str:
+    return f"{value:.1f}ms" if value is not None else "-"
+
+
+@app.command("analyze")
+def analyze_cmd(
+    source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
+    session: Annotated[str | None, typer.Option("--session", help="Session ID to analyze.")] = None,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens (16, 32, 64).")
+    ] = 16,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Analyze prefix caching efficiency and rank KV-cache invalidation root causes."""
+    try:
+        resolved_session, turns = load_session_turns(source, session_id=session)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
+    if as_json:
+        typer.echo(json.dumps(analysis.to_dict(), indent=2))
+        return
+
+    console = Console()
+    est_note = " [yellow](estimated block boundaries)[/yellow]" if analysis.is_estimated else ""
+    cached_val = (
+        str(analysis.backend_cached_tokens) if analysis.backend_cached_tokens is not None else "-"
+    )
+    prompt_val = (
+        str(analysis.backend_prompt_tokens) if analysis.backend_prompt_tokens is not None else "-"
+    )
+    summary_body = (
+        f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
+        f"[bold]Prefix Reuse Rate:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}{est_note}\n"
+        f"[bold]Backend Hit Rate:[/bold]  {_fmt_pct(analysis.backend_cache_hit_rate)} "
+        f"(cached={cached_val} / prompt={prompt_val})\n"
+        f"[bold]Wasted Prefill:[/bold]    {analysis.wasted_recompute_tokens} tokens "
+        f"({analysis.invalidated_blocks} invalidated blocks @ {analysis.block_size} tok/blk)\n"
+        f"[bold]TTFT p50 / p95:[/bold]    {_fmt_ms(analysis.ttft_p50_ms)} / "
+        f"{_fmt_ms(analysis.ttft_p95_ms)}"
+    )
+    console.print(Panel(summary_body, title="toknix analyze", border_style="cyan"))
+
+    table = Table(title="Root-Cause Ranking")
+    table.add_column("Root Cause", style="bold")
+    table.add_column("Count", justify="right")
+    if analysis.root_cause_counts:
+        for code, count in analysis.root_cause_counts:
+            table.add_row(code.value, str(count))
+    else:
+        table.add_row("none", "0")
+    console.print(table)
+
+
+@app.command("diff")
+def diff_cmd(
+    source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
+    seq_a: Annotated[int, typer.Argument(help="Reference turn sequence number.")],
+    seq_b: Annotated[int, typer.Argument(help="Target turn sequence number.")],
+    session: Annotated[str | None, typer.Option("--session", help="Session ID to inspect.")] = None,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens.")
+    ] = 16,
+) -> None:
+    """Show exact block/token/field divergence between two captured turns."""
+    try:
+        resolved_session, turns = load_session_turns(source, session_id=session)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    by_seq = {t.seq_num: t for t in turns}
+    if seq_a not in by_seq or seq_b not in by_seq:
+        typer.echo(
+            f"Error: Turn seq {seq_a} or {seq_b} not found in session '{resolved_session}'.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    report = diff_turns(by_seq[seq_a], by_seq[seq_b], block_size=block_size)
+    al = report.alignment
+    console = Console()
+    est_tag = "estimated" if al.is_estimated else al.token_count_mode.value
+    causes = ", ".join(c.value for c in report.root_causes)
+    body = (
+        f"[bold]Session:[/bold]       {resolved_session} (#{seq_a} -> #{seq_b})\n"
+        f"[bold]Root Causes:[/bold]   {causes}\n"
+        f"[bold]Section/Field:[/bold] {al.culprit_section or '-'} / {report.culprit_field or '-'}\n"
+        f"[bold]Boundary:[/bold]      byte={al.first_divergent_byte} "
+        f"token={al.first_divergent_token} block={al.first_divergent_block} "
+        f"(size={al.block_size}, {est_tag})\n"
+        f"[bold]Blocks:[/bold]        reusable={al.reusable_blocks} "
+        f"invalidated={al.invalidated_blocks} total={al.total_blocks} "
+        f"wasted={al.wasted_recompute_tokens} tok\n"
+        f"[bold]Summary:[/bold]       {report.summary}\n"
+        f"[bold]Fix:[/bold]           {report.recommendation}"
+    )
+    if report.diff_snippet_before is not None or report.diff_snippet_after is not None:
+        body += (
+            f"\n\n[red]- Before:[/red] {report.diff_snippet_before or ''}\n"
+            f"[green]+ After:[/green]  {report.diff_snippet_after or ''}"
+        )
+    console.print(Panel(body, title=f"toknix diff #{seq_a} -> #{seq_b}", border_style="yellow"))
+
+
+@app.command("simulate")
+def simulate_cmd(
+    source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
+    session: Annotated[
+        str | None, typer.Option("--session", help="Session ID to simulate.")
+    ] = None,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens.")
+    ] = 16,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Run offline What-If simulation of deterministic prefix fixes (no network/API cost)."""
+    try:
+        resolved_session, turns = load_session_turns(source, session_id=session)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    sim = simulate_what_if(turns, session_id=resolved_session, block_size=block_size)
+    if as_json:
+        typer.echo(json.dumps(sim.to_dict(), indent=2))
+        return
+
+    console = Console()
+    est_note = " [yellow](estimated)[/yellow]" if sim.is_estimated else ""
+    header = (
+        f"[bold]Baseline Reuse:[/bold]  {_fmt_pct(sim.baseline_prefix_reuse_rate)} "
+        f"(wasted={sim.baseline_wasted_tokens} tok, "
+        f"{sim.baseline_invalidated_blocks} blk){est_note}\n"
+        f"[bold]Simulated Reuse:[/bold] {_fmt_pct(sim.simulated_prefix_reuse_rate)} "
+        f"(wasted={sim.simulated_wasted_tokens} tok, "
+        f"{sim.simulated_invalidated_blocks} blk)\n"
+        f"[bold]Rescued:[/bold]         [green]{sim.tokens_rescued} tokens / "
+        f"{sim.blocks_rescued} blocks[/green]"
+    )
+    console.print(Panel(header, title="toknix simulate (What-If)", border_style="green"))
+
+    table = Table(title="Per-Fix Impact")
+    table.add_column("Fix", style="bold")
+    table.add_column("Reuse After", justify="right")
+    table.add_column("Tokens Rescued", justify="right")
+    table.add_column("Blocks Rescued", justify="right")
+    for impact in sim.fix_impacts:
+        table.add_row(
+            impact.fix_id,
+            _fmt_pct(impact.simulated_prefix_reuse_rate),
+            str(impact.tokens_rescued),
+            str(impact.blocks_rescued),
+        )
+    console.print(table)
+
+
+@app.command("gate")
+def gate_cmd(
+    source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
+    min_prefix_reuse: Annotated[
+        float,
+        typer.Option("--min-prefix-reuse", help="Minimum acceptable prefix reuse rate (0..1)."),
+    ] = 0.85,
+    max_tool_drift: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tool-drift",
+            help="Maximum allowed tool order drift or schema mutation events.",
+        ),
+    ] = None,
+    session: Annotated[str | None, typer.Option("--session", help="Session ID to gate.")] = None,
+    block_size: Annotated[
+        int, typer.Option("--block-size", help="KV-cache block size in tokens.")
+    ] = 16,
+) -> None:
+    """Enforce deterministic CI thresholds on KV-cache prefix reuse and tool drift."""
+    try:
+        resolved_session, turns = load_session_turns(source, session_id=session)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
+    console = Console()
+    failures: list[str] = []
+
+    if analysis.prefix_reuse_rate is not None and analysis.prefix_reuse_rate < min_prefix_reuse:
+        failures.append(
+            f"prefix_reuse_rate {_fmt_pct(analysis.prefix_reuse_rate)} < "
+            f"threshold {_fmt_pct(min_prefix_reuse)}"
+        )
+
+    tool_causes = {RootCauseCode.TOOL_ORDER_DRIFT, RootCauseCode.TOOL_SCHEMA_MUTATION}
+    tool_drift_turns = [
+        rep for rep in analysis.turn_reports if any(c in tool_causes for c in rep.root_causes)
+    ]
+    if max_tool_drift is not None and len(tool_drift_turns) > max_tool_drift:
+        failures.append(f"tool_drift_events {len(tool_drift_turns)} > threshold {max_tool_drift}")
+
+    if failures:
+        console.print("[bold red]GATE FAILED[/bold red]")
+        for msg in failures:
+            console.print(f"  - {msg}")
+        culprits = [
+            rep for rep in analysis.turn_reports if rep.root_causes != (RootCauseCode.NONE,)
+        ]
+        for rep in culprits:
+            codes = ", ".join(c.value for c in rep.root_causes)
+            console.print(f"  turn #{rep.seq_num}: [{codes}] {rep.summary}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]GATE PASSED[/bold green] "
+        f"(session={analysis.session_id}, prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"tool_drift={len(tool_drift_turns)})"
+    )
