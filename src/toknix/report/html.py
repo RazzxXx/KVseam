@@ -57,6 +57,7 @@ def _build_turn_rows(
             diff_before = rep.diff_snippet_before
             diff_after = rep.diff_snippet_after
             wasted_tokens = al.wasted_recompute_tokens
+            evicted_tokens = rep.evicted_tokens
             compared_to = rep.compared_to_seq_num
             first_div_byte = al.first_divergent_byte
             first_div_token = al.first_divergent_token
@@ -79,6 +80,7 @@ def _build_turn_rows(
             diff_before = None
             diff_after = None
             wasted_tokens = 0
+            evicted_tokens = 0
             compared_to = None
             first_div_byte = None
             first_div_token = None
@@ -116,6 +118,7 @@ def _build_turn_rows(
                 "reusable_blocks": reusable,
                 "invalidated_blocks": invalidated,
                 "wasted_tokens": wasted_tokens,
+                "evicted_tokens": evicted_tokens,
                 "truncated_blocks": total_blocks > _MAX_RENDERED_BLOCKS_PER_ROW,
                 "blocks": blocks,
                 "root_causes": causes,
@@ -318,6 +321,7 @@ _HTML_TEMPLATE = """<!doctype html>
         (e.g. in system or tool ordering) masks downstream fixes (e.g. schema key
         canonicalization) until applied together.
       </div>
+      <div id="cost-ttl" class="detail" style="margin-top:12px"></div>
     </section>
   </div>
 </div>
@@ -363,11 +367,13 @@ _HTML_TEMPLATE = """<!doctype html>
     : "not reported";
 
   var reuseLabel = analysis.is_estimated ? "estimated boundaries" : "exact tokenizer";
-  var wasteSub = backendText + " | " + analysis.invalidated_blocks + " blk invalidated";
+  var evictedTot = analysis.total_evicted_tokens || 0;
+  var wasteSub = backendText + " | " + evictedTot + " evicted | " +
+    analysis.invalidated_blocks + " blk inv.";
   var ttftVal = fmtMs(analysis.ttft_p50_ms) + " / " + fmtMs(analysis.ttft_p95_ms);
   var kpiItems = [
     ["Prefix Reuse Rate", fmtPct(analysis.prefix_reuse_rate), reuseLabel],
-    ["Wasted Prefill", analysis.wasted_recompute_tokens + " tok", wasteSub],
+    ["Wasted / Evicted", analysis.wasted_recompute_tokens + " / " + evictedTot + " tok", wasteSub],
     ["TTFT p50 / p95", ttftVal, "measured at proxy"],
     ["Top Root Cause", topCause, topCount]
   ];
@@ -392,7 +398,8 @@ _HTML_TEMPLATE = """<!doctype html>
       " | byte=" + (row.first_divergent_byte !== null ? row.first_divergent_byte : "-") +
       " | tok=" + (row.first_divergent_token !== null ? row.first_divergent_token : "-") +
       " | blk=" + (row.first_divergent_block !== null ? row.first_divergent_block : "-") +
-      " | wasted=" + row.wasted_tokens + " tok"
+      " | wasted=" + row.wasted_tokens + " tok (prefix)" +
+      " | evicted=" + (row.evicted_tokens || 0) + " tok (backend)"
     ));
     detailEl.appendChild(el("p", null, "Summary: " + row.summary));
     detailEl.appendChild(el("p", null, "Recommendation: " + row.recommendation));
@@ -469,6 +476,29 @@ _HTML_TEMPLATE = """<!doctype html>
     tr.appendChild(el("td", "num", fix.blocks_rescued));
     tbody.appendChild(tr);
   });
+
+  var costBox = document.getElementById("cost-ttl");
+  var ttl = sim.ttl_simulation;
+  costBox.appendChild(el("h2", null, "Est. Cost & TTL Impact (5m vs 1h)"));
+  if (sim.est_actual_cost_usd === null || sim.est_actual_cost_usd === undefined) {
+    costBox.appendChild(el("div", "meta",
+      "Local inference ($0 API cost — pass --input-price to model cloud cost)."
+    ));
+  } else {
+    costBox.appendChild(el("div", "meta",
+      "model=" + sim.pricing_model + " | est. USD as of " + sim.pricing_as_of +
+      " ($" + sim.input_price_per_mtok_usd + "/MTok input) | " +
+      "actual=$" + sim.est_actual_cost_usd.toFixed(4) +
+      " | wasted=$" + (sim.est_wasted_cost_usd || 0).toFixed(4) +
+      " | simulated=$" + (sim.est_simulated_cost_usd || 0).toFixed(4) +
+      " | est. savings=$" + (sim.est_savings_usd || 0).toFixed(4)
+    ));
+  }
+  if (ttl) {
+    var ttlLine = "TTL 5m vs 1h: rec=" + ttl.recommendation +
+      " (rewrites 5m=" + ttl.rewrites_5m + ", 1h=" + ttl.rewrites_1h + ") — " + ttl.reason;
+    costBox.appendChild(el("p", null, ttlLine));
+  }
 })();
 </script>
 </body>
@@ -496,11 +526,24 @@ def write_xray_report(
     *,
     session_id: str | None = None,
     block_size: int = 16,
+    input_price_per_mtok: float | None = None,
+    ttl_seconds: int | None = None,
 ) -> Path:
     """Load *source*, analyze + simulate offline, and write an HTML X-Ray report."""
     resolved_session, turns = load_session_turns(source, session_id=session_id)
-    analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
-    simulation = simulate_what_if(turns, session_id=resolved_session, block_size=block_size)
+    analysis = analyze_session(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        ttl_seconds=ttl_seconds,
+    )
+    simulation = simulate_what_if(
+        turns,
+        session_id=resolved_session,
+        block_size=block_size,
+        input_price_per_mtok=input_price_per_mtok,
+        ttl_seconds=ttl_seconds,
+    )
     html = render_xray_html(analysis, simulation, turns)
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)

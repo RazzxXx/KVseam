@@ -29,6 +29,19 @@ def render_gate_markdown(
     backend_hit = _fmt_pct(analysis.backend_cache_hit_rate)
     tool_limit = "unlimited" if max_tool_drift is None else str(max_tool_drift)
 
+    cost_line = (
+        f"est. ${simulation.est_savings_usd:.4f} saved "
+        f"(actual ${simulation.est_actual_cost_usd:.4f}, as of {simulation.pricing_as_of})"
+        if (simulation.est_savings_usd is not None and simulation.est_actual_cost_usd is not None)
+        else "Local inference ($0 API cost)"
+    )
+    ttl_sim = simulation.ttl_simulation
+    ttl_line = (
+        f"`{ttl_sim.recommendation}` (rewrites 5m={ttl_sim.rewrites_5m}, 1h={ttl_sim.rewrites_1h})"
+        if ttl_sim is not None
+        else "-"
+    )
+
     lines = [
         f"## Toknix KV-Cache Gate: {status}",
         "",
@@ -38,7 +51,8 @@ def render_gate_markdown(
         f"| Prefix Reuse Rate | {_fmt_pct(analysis.prefix_reuse_rate)}{mode_note} "
         f"(min `{_fmt_pct(min_prefix_reuse)}`) |",
         f"| Backend Cache Hit Rate | {backend_hit} |",
-        f"| Wasted Prefill | {analysis.wasted_recompute_tokens} tokens "
+        f"| Wasted / Evicted Tokens | {analysis.wasted_recompute_tokens} prefix / "
+        f"{analysis.total_evicted_tokens} evicted "
         f"({analysis.invalidated_blocks} blocks @ {analysis.block_size} tok/blk) |",
         f"| Top Root Cause | `{top_cause}` ({top_count}) |",
         f"| Max Tool Drift | `{tool_limit}` |",
@@ -47,6 +61,8 @@ def render_gate_markdown(
         f"{simulation.blocks_rescued} blocks "
         f"({_fmt_pct(simulation.baseline_prefix_reuse_rate)} -> "
         f"{_fmt_pct(simulation.simulated_prefix_reuse_rate)}) |",
+        f"| Est. Cost / Savings | {cost_line} |",
+        f"| TTL 5m vs 1h | {ttl_line} |",
         "",
     ]
 
@@ -61,13 +77,13 @@ def render_gate_markdown(
     if culprits:
         lines.append("### Flagged Turns")
         lines.append("")
-        lines.append("| Turn | Root Causes | Wasted Tokens | Summary |")
-        lines.append("| --- | --- | ---: | --- |")
+        lines.append("| Turn | Root Causes | Wasted | Evicted | Summary |")
+        lines.append("| --- | --- | ---: | ---: | --- |")
         for rep in culprits:
             causes = ", ".join(c.value for c in rep.root_causes)
             lines.append(
                 f"| #{rep.seq_num} | `{causes}` | {rep.alignment.wasted_recompute_tokens} "
-                f"| {rep.summary} |"
+                f"| {rep.evicted_tokens} | {rep.summary} |"
             )
         lines.append("")
 
