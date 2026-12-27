@@ -1,0 +1,367 @@
+"""Unit tests for deterministic root-cause diagnostics and block-boundary X-Ray."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from toknix.analyzer import (
+    analyze_session,
+    compute_block_alignment,
+    diff_turns,
+    strip_volatile_patterns,
+)
+from toknix.models import (
+    CacheTelemetry,
+    CapturedTurn,
+    ProviderFormat,
+    RootCauseCode,
+    TokenCountMode,
+    parse_request_payload,
+)
+
+
+def _turn(
+    seq_num: int,
+    payload: dict[str, Any],
+    *,
+    provider: ProviderFormat = ProviderFormat.OLLAMA_CHAT,
+    endpoint: str = "/api/chat",
+    model: str = "llama3.1:8b",
+    prompt_tokens: int | None = None,
+    cached_tokens: int | None = None,
+    load_duration_ms: float | None = None,
+    ttft_ms: float | None = 20.0,
+    raw_usage_json: str | None = None,
+    session_id: str = "s-test",
+) -> CapturedTurn:
+    raw_str = json.dumps(payload)
+    norm = parse_request_payload(raw_str.encode("utf-8"), endpoint=endpoint, provider=provider)
+    return CapturedTurn(
+        turn_id=f"t-{seq_num}",
+        session_id=session_id,
+        seq_num=seq_num,
+        timestamp_utc=f"2026-12-27T00:00:{seq_num:02d}+00:00",
+        provider=provider,
+        endpoint=endpoint,
+        model=model,
+        ttft_ms=ttft_ms,
+        total_latency_ms=(ttft_ms or 0.0) + 30.0,
+        status_code=200,
+        streamed=True,
+        request_raw_json=raw_str,
+        normalized_payload=norm,
+        telemetry=CacheTelemetry(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=8,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+            raw_usage_json=raw_usage_json,
+            load_duration_ms=load_duration_ms,
+        ),
+    )
+
+
+def _pad(prefix: str, words: int) -> str:
+    return " ".join(f"{prefix}{i}" for i in range(words))
+
+
+def test_strip_volatile_patterns() -> None:
+    text = (
+        "Now=2026-12-27T01:23:45.678Z id=550e8400-e29b-41d4-a716-446655440000 "
+        "request_id=req_abc123 ts=1766800000 step 4"
+    )
+    cleaned, kinds = strip_volatile_patterns(text)
+    assert "<TIMESTAMP>" in cleaned
+    assert "<UUID>" in cleaned
+    assert "<ID>" in cleaned
+    assert "<UNIX_TS>" in cleaned
+    assert "<N>" in cleaned
+    assert "iso_timestamp" in kinds
+    assert "uuid" in kinds
+    assert "request_id" in kinds
+
+
+def test_volatile_system_field_vs_system_prompt_swap() -> None:
+    base = _pad("policy", 24)
+    t1 = _turn(
+        1,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": f"{base} time=2026-12-27T00:00:01Z"},
+                {"role": "user", "content": "hi"},
+            ],
+        },
+    )
+    t2 = _turn(
+        2,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": f"{base} time=2026-12-27T00:05:99Z"},
+                {"role": "user", "content": "hi"},
+            ],
+        },
+    )
+    rep_vol = diff_turns(t1, t2, block_size=16)
+    assert rep_vol.root_causes == (RootCauseCode.VOLATILE_SYSTEM_FIELD,)
+    assert rep_vol.alignment.culprit_section == "system"
+    assert rep_vol.alignment.is_estimated is True
+
+    t3 = _turn(
+        3,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": "Completely different assistant instructions."},
+                {"role": "user", "content": "hi"},
+            ],
+        },
+    )
+    rep_swap = diff_turns(t2, t3, block_size=16)
+    assert rep_swap.root_causes == (RootCauseCode.SYSTEM_PROMPT_SWAP,)
+    assert rep_swap.alignment.culprit_section == "system"
+
+
+def test_interleaved_title_generator_eviction_not_false_double_swap() -> None:
+    main_sys = "You are a senior Rust coding agent. " + _pad("rule", 20)
+    t1 = _turn(
+        1,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": main_sys},
+                {"role": "user", "content": "Inspect main.rs"},
+            ],
+        },
+    )
+    t2 = _turn(
+        2,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": "Generate a 3-word chat title."},
+                {"role": "user", "content": "Inspect main.rs"},
+            ],
+        },
+    )
+    t3 = _turn(
+        3,
+        {
+            "model": "llama3.1:8b",
+            "messages": [
+                {"role": "system", "content": main_sys},
+                {"role": "user", "content": "Inspect main.rs"},
+                {"role": "assistant", "content": "Reading..."},
+                {"role": "user", "content": "Fix borrow error"},
+            ],
+        },
+    )
+    analysis = analyze_session([t1, t2, t3], block_size=16)
+    assert RootCauseCode.INTERLEAVED_REQUEST_EVICTION in analysis.turn_reports[0].root_causes
+    assert RootCauseCode.INTERLEAVED_REQUEST_EVICTION in analysis.turn_reports[1].root_causes
+    assert RootCauseCode.SYSTEM_PROMPT_SWAP not in analysis.turn_reports[0].root_causes
+    assert RootCauseCode.SYSTEM_PROMPT_SWAP not in analysis.turn_reports[1].root_causes
+    assert analysis.turn_reports[1].compared_to_seq_num == 1
+
+
+def test_tool_order_drift_and_schema_key_reorder_vs_semantic_mutation() -> None:
+    tool_a = {
+        "type": "function",
+        "function": {
+            "name": "alpha",
+            "description": "Alpha tool",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+        },
+    }
+    tool_b = {
+        "type": "function",
+        "function": {
+            "name": "beta",
+            "description": "Beta tool",
+            "parameters": {"type": "object", "properties": {"y": {"type": "integer"}}},
+        },
+    }
+    tool_a_reordered = {
+        "type": "function",
+        "function": {
+            "name": "alpha",
+            "description": "Alpha tool",
+            "parameters": {"properties": {"x": {"type": "string"}}, "type": "object"},
+        },
+    }
+    tool_a_mutated = {
+        "type": "function",
+        "function": {
+            "name": "alpha",
+            "description": "Alpha tool v2",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+        },
+    }
+
+    t1 = _turn(
+        1,
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [tool_a, tool_b]},
+    )
+    t2 = _turn(
+        2,
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [tool_b, tool_a]},
+    )
+    rep_order = diff_turns(t1, t2)
+    assert rep_order.root_causes == (RootCauseCode.TOOL_ORDER_DRIFT,)
+    assert rep_order.alignment.culprit_section == "tools"
+
+    t3 = _turn(
+        3,
+        {
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool_a_reordered, tool_b],
+        },
+    )
+    rep_key = diff_turns(t1, t3)
+    assert rep_key.root_causes == (RootCauseCode.TOOL_SCHEMA_MUTATION,)
+    assert any("key-order mutation" in d for d in rep_key.details)
+
+    t4 = _turn(
+        4,
+        {
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool_a_mutated, tool_b],
+        },
+    )
+    rep_sem = diff_turns(t1, t4)
+    assert rep_sem.root_causes == (RootCauseCode.TOOL_SCHEMA_MUTATION,)
+    assert any("mutated" in d and "key-order" not in d for d in rep_sem.details)
+
+
+def test_history_prefix_shift() -> None:
+    t1 = _turn(
+        1,
+        {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "Static system"},
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "reply 1"},
+                {"role": "user", "content": "turn 2"},
+            ],
+        },
+    )
+    t2 = _turn(
+        2,
+        {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "Static system"},
+                {"role": "user", "content": "SUMMARY: earlier turn"},
+                {"role": "user", "content": "turn 2"},
+                {"role": "user", "content": "turn 3"},
+            ],
+        },
+    )
+    rep = diff_turns(t1, t2)
+    assert rep.root_causes == (RootCauseCode.HISTORY_PREFIX_SHIFT,)
+    assert rep.alignment.culprit_section == "messages"
+
+
+def test_eviction_model_unloaded_and_anti_false_positive_filters() -> None:
+    base_payload = {
+        "model": "llama3.1:8b",
+        "messages": [
+            {"role": "system", "content": _pad("sys", 40)},
+            {"role": "user", "content": _pad("usr", 40)},
+        ],
+    }
+
+    # Ollama model unloaded eviction (high load_duration_ms)
+    t1 = _turn(1, base_payload, prompt_tokens=160, cached_tokens=0, load_duration_ms=50.0)
+    t2 = _turn(2, base_payload, prompt_tokens=160, cached_tokens=0, load_duration_ms=1500.0)
+    assert diff_turns(t1, t2, block_size=16).root_causes == (RootCauseCode.MODEL_UNLOADED_EVICTION,)
+
+    # Server eviction suspected (low load_duration_ms)
+    t3 = _turn(3, base_payload, prompt_tokens=160, cached_tokens=0, load_duration_ms=10.0)
+    assert diff_turns(t1, t3, block_size=16).root_causes == (
+        RootCauseCode.SERVER_EVICTION_SUSPECTED,
+    )
+
+    # Filter 1: cached_tokens is None -> MUST NOT emit SERVER_EVICTION_SUSPECTED
+    t_none = _turn(4, base_payload, prompt_tokens=160, cached_tokens=None)
+    assert diff_turns(t1, t_none, block_size=16).root_causes == (RootCauseCode.NONE,)
+
+    # Filter 2: OpenAI prompt_tokens < 1024 -> MUST NOT emit SERVER_EVICTION_SUSPECTED
+    oa1 = _turn(
+        1,
+        base_payload,
+        provider=ProviderFormat.OPENAI_CHAT,
+        endpoint="/v1/chat/completions",
+        model="gpt-4o",
+        prompt_tokens=512,
+        cached_tokens=0,
+    )
+    oa2 = _turn(
+        2,
+        base_payload,
+        provider=ProviderFormat.OPENAI_CHAT,
+        endpoint="/v1/chat/completions",
+        model="gpt-4o",
+        prompt_tokens=512,
+        cached_tokens=0,
+    )
+    assert diff_turns(oa1, oa2, block_size=16).root_causes == (RootCauseCode.NONE,)
+
+    # Filter 3: Anthropic without cache_control -> MUST NOT emit SERVER_EVICTION_SUSPECTED
+    an1 = _turn(
+        1,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "system": _pad("s", 120),
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+        prompt_tokens=2048,
+        cached_tokens=0,
+    )
+    an2 = _turn(
+        2,
+        {
+            "model": "claude-3-5-sonnet-20241022",
+            "system": _pad("s", 120),
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+        prompt_tokens=2048,
+        cached_tokens=0,
+    )
+    assert diff_turns(an1, an2, block_size=16).root_causes == (RootCauseCode.NONE,)
+
+
+@pytest.mark.parametrize("block_size", [16, 32, 64])
+def test_compute_block_alignment_supports_block_sizes(block_size: int) -> None:
+    p1 = parse_request_payload(
+        json.dumps(
+            {"model": "llama3.1:8b", "messages": [{"role": "user", "content": _pad("w", 80)}]}
+        ).encode(),
+        endpoint="/api/chat",
+    )
+    p2 = parse_request_payload(
+        json.dumps(
+            {
+                "model": "llama3.1:8b",
+                "messages": [{"role": "user", "content": _pad("w", 80) + " extra"}],
+            }
+        ).encode(),
+        endpoint="/api/chat",
+    )
+    al = compute_block_alignment(p1, p2, model="llama3.1:8b", block_size=block_size)
+    assert al.block_size == block_size
+    assert al.total_blocks >= al.reusable_blocks
+    assert al.is_estimated is True

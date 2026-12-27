@@ -16,11 +16,11 @@ Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
 - [x] `./tools/gate.sh` en verde.
 
 ## Hito 3 — Motor Determinista de Causas Raíz + `analyze` / `diff` / `gate`
-- [ ] Analizador determinista de prefix caching y tool-schema drift en `src/toknix/analyzer/`.
-- [ ] Distinción explícita entre conteo exacto de tokens y estimación.
-- [ ] Comandos CLI `analyze`, `diff` y `gate` en `src/toknix/cli/`.
-- [ ] Tests con trazas deterministas en `tests/fixtures/`.
-- [ ] `./tools/gate.sh` en verde.
+- [x] Analizador determinista de prefix caching, tool-schema drift y simulador What-If en `src/toknix/analyzer/`.
+- [x] Distinción explícita entre conteo exacto de tokens y estimación.
+- [x] Comandos CLI `analyze`, `diff`, `simulate` y `gate` en `src/toknix/cli/`.
+- [x] Tests con trazas deterministas en `tests/`.
+- [x] `./tools/gate.sh` en verde.
 
 ## Hito 4 — Reporte HTML Autocontenido + Mock SSE Benchmark Suite
 - [ ] Salida Rich en terminal y reporte HTML autocontenido (cero assets externos) en `src/toknix/report/`.
