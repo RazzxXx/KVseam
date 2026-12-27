@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -463,12 +464,14 @@ def test_cli_watch_once_and_non_tty_live_fallback(
     # Verify CLI help exposes --redact and --live
     proxy_help = runner.invoke(cli_main.app, ["proxy", "--help"])
     assert proxy_help.exit_code == 0
-    assert "--redact" in proxy_help.output
-    assert "--live" in proxy_help.output
+    proxy_help_text = re.sub(r"\x1b\[[0-9;]*m", "", proxy_help.output)
+    assert "--redact" in proxy_help_text
+    assert "--live" in proxy_help_text
 
     wrap_help = runner.invoke(cli_main.app, ["wrap", "--help"])
     assert wrap_help.exit_code == 0
-    assert "--redact" in wrap_help.output
+    wrap_help_text = re.sub(r"\x1b\[[0-9;]*m", "", wrap_help.output)
+    assert "--redact" in wrap_help_text
 
     # Verify non-TTY fallback on `kvseam proxy --live`
     ran_server = False

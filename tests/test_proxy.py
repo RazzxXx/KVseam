@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import socket
 import time
 from collections.abc import AsyncIterator
@@ -436,8 +437,9 @@ def test_cli_proxy_help_banner_and_turn_summary() -> None:
     runner = CliRunner()
     result = runner.invoke(cli_app, ["proxy", "--help"])
     assert result.exit_code == 0
+    help_text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     for flag in ("--upstream", "--host", "--port", "--db", "--session"):
-        assert flag in result.output
+        assert flag in help_text
 
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, width=120)
