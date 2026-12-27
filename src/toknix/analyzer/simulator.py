@@ -1,17 +1,20 @@
-"""Offline What-If simulator quantifying savings from deterministic prefix fixes."""
+"""Offline What-If simulator quantifying token, block, USD, and TTL (5m vs 1h) savings."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from toknix.analyzer.diagnostics import analyze_session, strip_volatile_patterns
+from toknix.analyzer.pricing import ModelPricing, resolve_pricing
 from toknix.models import (
     CapturedTurn,
     SystemBlock,
     ToolSpec,
     build_raw_prefix_bytes,
+    count_tokens,
     sha256_hex,
 )
 
@@ -39,6 +42,34 @@ class FixImpact:
 
 
 @dataclass(frozen=True, slots=True)
+class TTLSimulation:
+    """Economic comparison of 5-minute vs 1-hour cache TTL across session idle gaps."""
+
+    pauses_between_5m_and_1h: int
+    pauses_over_1h: int
+    rewrites_5m: int
+    rewrites_1h: int
+    est_cost_5m_usd: float | None
+    est_cost_1h_usd: float | None
+    est_savings_1h_usd: float | None
+    recommendation: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pauses_between_5m_and_1h": self.pauses_between_5m_and_1h,
+            "pauses_over_1h": self.pauses_over_1h,
+            "rewrites_5m": self.rewrites_5m,
+            "rewrites_1h": self.rewrites_1h,
+            "est_cost_5m_usd": self.est_cost_5m_usd,
+            "est_cost_1h_usd": self.est_cost_1h_usd,
+            "est_savings_1h_usd": self.est_savings_1h_usd,
+            "recommendation": self.recommendation,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SimulationReport:
     """Before-vs-after offline What-If simulation report."""
 
@@ -54,6 +85,14 @@ class SimulationReport:
     blocks_rescued: int
     is_estimated: bool
     fix_impacts: tuple[FixImpact, ...]
+    pricing_model: str | None = None
+    pricing_as_of: str | None = None
+    input_price_per_mtok_usd: float | None = None
+    est_actual_cost_usd: float | None = None
+    est_wasted_cost_usd: float | None = None
+    est_simulated_cost_usd: float | None = None
+    est_savings_usd: float | None = None
+    ttl_simulation: TTLSimulation | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,7 +108,125 @@ class SimulationReport:
             "blocks_rescued": self.blocks_rescued,
             "is_estimated": self.is_estimated,
             "fix_impacts": [impact.to_dict() for impact in self.fix_impacts],
+            "pricing_model": self.pricing_model,
+            "pricing_as_of": self.pricing_as_of,
+            "input_price_per_mtok_usd": self.input_price_per_mtok_usd,
+            "est_actual_cost_usd": self.est_actual_cost_usd,
+            "est_wasted_cost_usd": self.est_wasted_cost_usd,
+            "est_simulated_cost_usd": self.est_simulated_cost_usd,
+            "est_savings_usd": self.est_savings_usd,
+            "ttl_simulation": (
+                None if self.ttl_simulation is None else self.ttl_simulation.to_dict()
+            ),
         }
+
+
+def _parse_ts(raw: str) -> float | None:
+    if not raw:
+        return None
+    norm = raw.strip()
+    if norm.endswith("Z"):
+        norm = f"{norm[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _turn_prompt_tokens(turn: CapturedTurn) -> int:
+    if turn.telemetry.prompt_tokens is not None and turn.telemetry.prompt_tokens > 0:
+        return turn.telemetry.prompt_tokens
+    norm = turn.normalized_payload
+    if norm is not None:
+        text = norm.raw_prefix_bytes.decode("utf-8", errors="replace")
+        return count_tokens(text, model=turn.model or None).count
+    return 0
+
+
+def _simulate_ttl_5m_vs_1h(
+    ordered: Sequence[CapturedTurn],
+    pricing: ModelPricing | None,
+) -> TTLSimulation:
+    pauses_5m_1h = 0
+    pauses_over_1h = 0
+    rewrites_5m = 0
+    rewrites_1h = 0
+    cost_5m = 0.0
+    cost_1h = 0.0
+
+    for idx, turn in enumerate(ordered):
+        prefix_toks = _turn_prompt_tokens(turn)
+        if idx == 0:
+            if pricing is not None:
+                unit = pricing.input_per_mtok_usd / 1_000_000.0
+                cost_5m += prefix_toks * unit * pricing.cache_write_5m_multiplier
+                cost_1h += prefix_toks * unit * pricing.cache_write_1h_multiplier
+            continue
+
+        prev_ts = _parse_ts(ordered[idx - 1].timestamp_utc)
+        curr_ts = _parse_ts(turn.timestamp_utc)
+        gap = (curr_ts - prev_ts) if (prev_ts is not None and curr_ts is not None) else 0.0
+        reusable = min(_turn_prompt_tokens(ordered[idx - 1]), prefix_toks)
+        unit = (pricing.input_per_mtok_usd / 1_000_000.0) if pricing is not None else 0.0
+
+        if gap > 3600.0:
+            pauses_over_1h += 1
+            rewrites_5m += 1
+            rewrites_1h += 1
+            cost_5m += reusable * unit * (pricing.cache_write_5m_multiplier if pricing else 0.0)
+            cost_1h += reusable * unit * (pricing.cache_write_1h_multiplier if pricing else 0.0)
+        elif gap > 300.0:
+            pauses_5m_1h += 1
+            rewrites_5m += 1
+            cost_5m += reusable * unit * (pricing.cache_write_5m_multiplier if pricing else 0.0)
+            cost_1h += reusable * unit * (pricing.cache_read_multiplier if pricing else 0.0)
+        else:
+            cost_5m += reusable * unit * (pricing.cache_read_multiplier if pricing else 0.0)
+            cost_1h += reusable * unit * (pricing.cache_read_multiplier if pricing else 0.0)
+
+    if pricing is None:
+        return TTLSimulation(
+            pauses_between_5m_and_1h=pauses_5m_1h,
+            pauses_over_1h=pauses_over_1h,
+            rewrites_5m=rewrites_5m,
+            rewrites_1h=rewrites_1h,
+            est_cost_5m_usd=None,
+            est_cost_1h_usd=None,
+            est_savings_1h_usd=None,
+            recommendation="not_applicable_local",
+            reason="Local inference ($0 API cost — pass --input-price to model cloud TTL cost).",
+        )
+
+    savings = cost_5m - cost_1h
+    if savings > 0:
+        return TTLSimulation(
+            pauses_between_5m_and_1h=pauses_5m_1h,
+            pauses_over_1h=pauses_over_1h,
+            rewrites_5m=rewrites_5m,
+            rewrites_1h=rewrites_1h,
+            est_cost_5m_usd=round(cost_5m, 6),
+            est_cost_1h_usd=round(cost_1h, 6),
+            est_savings_1h_usd=round(savings, 6),
+            recommendation="upgrade_1h",
+            reason=(
+                f"{pauses_5m_1h} idle gap(s) between 5m and 1h triggered {rewrites_5m} rewrite(s) "
+                f"at 5m TTL; 1h TTL saves est. ${savings:.4f}."
+            ),
+        )
+    return TTLSimulation(
+        pauses_between_5m_and_1h=pauses_5m_1h,
+        pauses_over_1h=pauses_over_1h,
+        rewrites_5m=rewrites_5m,
+        rewrites_1h=rewrites_1h,
+        est_cost_5m_usd=round(cost_5m, 6),
+        est_cost_1h_usd=round(cost_1h, 6),
+        est_savings_1h_usd=round(savings, 6),
+        recommendation="stay_5m",
+        reason="5m TTL is cheaper or equal given the observed idle pauses in this session.",
+    )
 
 
 def _transform_turns(
@@ -140,9 +297,17 @@ def simulate_what_if(
     *,
     session_id: str | None = None,
     block_size: int = 16,
+    input_price_per_mtok: float | None = None,
+    ttl_seconds: int | None = None,
 ) -> SimulationReport:
-    """Simulate safe in-memory prefix fixes without touching storage or network."""
-    baseline = analyze_session(turns, session_id=session_id, block_size=block_size)
+    """Simulate safe in-memory prefix fixes and cloud cost / TTL trade-offs."""
+    ordered = sorted(turns, key=lambda t: t.seq_num)
+    baseline = analyze_session(
+        ordered,
+        session_id=session_id,
+        block_size=block_size,
+        ttl_seconds=ttl_seconds,
+    )
 
     single_fixes: tuple[tuple[str, str, bool, bool, bool], ...] = (
         (
@@ -171,12 +336,17 @@ def simulate_what_if(
     impacts: list[FixImpact] = []
     for fix_id, desc, do_sort, do_canon, do_stab in single_fixes:
         sim_turns = _transform_turns(
-            turns,
+            ordered,
             sort_tools=do_sort,
             canonicalize_schemas=do_canon,
             stabilize_system=do_stab,
         )
-        sim_analysis = analyze_session(sim_turns, session_id=session_id, block_size=block_size)
+        sim_analysis = analyze_session(
+            sim_turns,
+            session_id=session_id,
+            block_size=block_size,
+            ttl_seconds=ttl_seconds,
+        )
         impacts.append(
             FixImpact(
                 fix_id=fix_id,
@@ -193,12 +363,50 @@ def simulate_what_if(
         )
 
     combined_turns = _transform_turns(
-        turns,
+        ordered,
         sort_tools=True,
         canonicalize_schemas=True,
         stabilize_system=True,
     )
-    combined = analyze_session(combined_turns, session_id=session_id, block_size=block_size)
+    combined = analyze_session(
+        combined_turns,
+        session_id=session_id,
+        block_size=block_size,
+        ttl_seconds=ttl_seconds,
+    )
+
+    tokens_rescued = max(0, baseline.wasted_recompute_tokens - combined.wasted_recompute_tokens)
+    blocks_rescued = max(0, baseline.invalidated_blocks - combined.invalidated_blocks)
+
+    sample_turn = ordered[0] if ordered else None
+    pricing = (
+        resolve_pricing(
+            sample_turn.model,
+            sample_turn.provider,
+            input_price_per_mtok=input_price_per_mtok,
+        )
+        if sample_turn is not None
+        else None
+    )
+    ttl_sim = _simulate_ttl_5m_vs_1h(ordered, pricing)
+
+    est_actual_cost: float | None = None
+    est_wasted_cost: float | None = None
+    est_sim_cost: float | None = None
+    est_savings: float | None = None
+    if pricing is not None:
+        unit = pricing.input_per_mtok_usd / 1_000_000.0
+        read_unit = unit * pricing.cache_read_multiplier
+        total_prompt = sum(_turn_prompt_tokens(t) for t in ordered)
+        cached_base = baseline.reused_prefix_tokens
+        cached_sim = combined.reused_prefix_tokens
+        est_actual_cost = round(
+            max(0, total_prompt - cached_base) * unit + cached_base * read_unit, 6
+        )
+        est_sim_cost = round(max(0, total_prompt - cached_sim) * unit + cached_sim * read_unit, 6)
+        wasted_plus_evicted = baseline.wasted_recompute_tokens + baseline.total_evicted_tokens
+        est_wasted_cost = round(wasted_plus_evicted * (unit - read_unit), 6)
+        est_savings = round(max(0.0, tokens_rescued * (unit - read_unit)), 6)
 
     return SimulationReport(
         session_id=baseline.session_id,
@@ -209,15 +417,24 @@ def simulate_what_if(
         simulated_wasted_tokens=combined.wasted_recompute_tokens,
         baseline_invalidated_blocks=baseline.invalidated_blocks,
         simulated_invalidated_blocks=combined.invalidated_blocks,
-        tokens_rescued=max(0, baseline.wasted_recompute_tokens - combined.wasted_recompute_tokens),
-        blocks_rescued=max(0, baseline.invalidated_blocks - combined.invalidated_blocks),
+        tokens_rescued=tokens_rescued,
+        blocks_rescued=blocks_rescued,
         is_estimated=baseline.is_estimated or combined.is_estimated,
         fix_impacts=tuple(impacts),
+        pricing_model=None if pricing is None else pricing.model_family,
+        pricing_as_of=None if pricing is None else pricing.pricing_as_of,
+        input_price_per_mtok_usd=None if pricing is None else pricing.input_per_mtok_usd,
+        est_actual_cost_usd=est_actual_cost,
+        est_wasted_cost_usd=est_wasted_cost,
+        est_simulated_cost_usd=est_sim_cost,
+        est_savings_usd=est_savings,
+        ttl_simulation=ttl_sim,
     )
 
 
 __all__ = [
     "FixImpact",
     "SimulationReport",
+    "TTLSimulation",
     "simulate_what_if",
 ]

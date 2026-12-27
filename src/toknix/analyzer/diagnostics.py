@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from toknix.models import (
@@ -228,7 +229,98 @@ def _has_anthropic_cache_control(turn: CapturedTurn) -> bool:
     return "cache_control" in turn.request_raw_json
 
 
+def _parse_utc_epoch(timestamp_utc: str) -> float | None:
+    if not timestamp_utc:
+        return None
+    normalized = timestamp_utc.strip()
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _expected_ttl_seconds(turn: CapturedTurn, explicit_ttl: int | None) -> float:
+    if explicit_ttl is not None:
+        return float(explicit_ttl)
+    norm = turn.normalized_payload
+    if norm is not None:
+        opts = dict(norm.runtime_options)
+        if turn.provider is ProviderFormat.ANTHROPIC_MESSAGES:
+            if any(bp.ttl == "1h" for bp in norm.cache_breakpoints):
+                return 3600.0
+            return 300.0
+        if turn.provider in (ProviderFormat.OPENAI_CHAT, ProviderFormat.OPENAI_RESPONSES):
+            if opts.get("prompt_cache_retention") == '"24h"':
+                return 86400.0
+            return 300.0
+        if turn.provider is ProviderFormat.GEMINI_GENERATE:
+            if "cached_content" in opts:
+                return 3600.0
+            return 300.0
+    return 300.0
+
+
+def _audit_anthropic_breakpoints(
+    curr: NormalizedPayload,
+    causes: list[RootCauseCode],
+) -> tuple[list[str], str | None]:
+    if curr.provider is not ProviderFormat.ANTHROPIC_MESSAGES:
+        return [], None
+    findings: list[str] = []
+    culprit: str | None = None
+    bps = curr.cache_breakpoints
+
+    if len(bps) > 4:
+        findings.append(
+            f"Anthropic hard limit exceeded: {len(bps)} cache_control breakpoints (max 4)."
+        )
+        culprit = "cache_control"
+
+    has_top_level = any(bp.location == "top_level" for bp in bps)
+    if not has_top_level and curr.uncached_trailing_tool_results >= 2:
+        findings.append(
+            f"{curr.uncached_trailing_tool_results} trailing tool_result blocks sit after "
+            "the last cache_control breakpoint."
+        )
+        if culprit is None:
+            culprit = "messages[].tool_result"
+
+    has_downstream_bp = any(
+        bp.location.startswith("system[") or bp.location.startswith("messages[") for bp in bps
+    )
+    has_msg_bp = any(bp.location.startswith("messages[") for bp in bps)
+    if has_downstream_bp and any(
+        c in causes for c in (RootCauseCode.TOOL_ORDER_DRIFT, RootCauseCode.TOOL_SCHEMA_MUTATION)
+    ):
+        findings.append("Tool drift occurred before an active downstream cache_control breakpoint.")
+        if culprit is None:
+            culprit = "tools[]"
+    elif has_msg_bp and RootCauseCode.VOLATILE_SYSTEM_FIELD in causes:
+        findings.append(
+            "Volatile field mutated in system prompt before an active message cache breakpoint."
+        )
+        if culprit is None:
+            culprit = "system_blocks"
+
+    return findings, culprit
+
+
 def _runner_options_recommendation(changed_keys: list[str]) -> str:
+    if "cache_prompt" in changed_keys:
+        return (
+            "Enable cache_prompt: true on llama.cpp / llama-server requests to keep KV-cache "
+            "prefix reuse active across turns."
+        )
+    if "id_slot" in changed_keys:
+        return (
+            "Pin a stable id_slot per conversation on llama.cpp / llama-server so consecutive "
+            "turns hit the same KV-cache slot."
+        )
     if "options.num_ctx" in changed_keys or "options.num_gpu" in changed_keys:
         return (
             "Pin a consistent options.num_ctx and options.num_gpu across requests to prevent "
@@ -241,6 +333,16 @@ def _runner_options_recommendation(changed_keys: list[str]) -> str:
             "Avoid toggling thinking/effort mid-session; Anthropic thinking/effort settings "
             "invalidate cached message prefixes."
         )
+    if any(
+        k in changed_keys
+        for k in ("prompt_cache_key", "prompt_cache_retention", "prompt_cache_options")
+    ):
+        return (
+            "Keep prompt_cache_key, prompt_cache_retention, and prompt_cache_options stable "
+            "across turns so OpenAI routes requests to the same cache bucket."
+        )
+    if "cached_content" in changed_keys or "tool_config" in changed_keys:
+        return "Keep Gemini cachedContent reference and toolConfig stable across turns."
     if "tool_choice" in changed_keys:
         return (
             "Keep tool_choice stable across turns; changing tool_choice can invalidate "
@@ -358,6 +460,7 @@ def diff_turns(
     *,
     block_size: int = 16,
     min_cacheable_tokens: int | None = None,
+    ttl_seconds: int | None = None,
 ) -> DivergenceReport:
     """Compare two captured turns and emit a deterministic :class:`DivergenceReport`."""
     prev = turn_a.normalized_payload
@@ -414,35 +517,51 @@ def diff_turns(
             and expected_reusable >= effective_min
             and cached < expected_reusable * 0.5
         )
+        creation_spike = (
+            tel.cache_creation_tokens is not None
+            and expected_reusable >= effective_min
+            and tel.cache_creation_tokens >= expected_reusable * 0.5
+            and (cached is None or cached < expected_reusable * 0.5)
+        )
+        evicted_tok = (
+            max(0, expected_reusable - (cached or 0)) if (cache_drop or creation_spike) else 0
+        )
         high_load = (
             tel.load_duration_ms is not None and tel.load_duration_ms >= _MODEL_UNLOAD_THRESHOLD_MS
         )
-        if changed_opt_keys and (cache_drop or high_load or cached is None):
-            keys_label = ", ".join(changed_opt_keys)
+        cache_prompt_disabled = curr_opts.get("cache_prompt") == "false"
+        if (changed_opt_keys and (cache_drop or high_load or cached is None)) or (
+            cache_prompt_disabled and (cache_drop or cached is None)
+        ):
+            opt_keys = list(changed_opt_keys)
+            if cache_prompt_disabled and "cache_prompt" not in opt_keys:
+                opt_keys.insert(0, "cache_prompt")
+            keys_label = ", ".join(opt_keys)
             return DivergenceReport(
                 turn_id=turn_b.turn_id,
                 previous_turn_id=turn_a.turn_id,
                 alignment=alignment,
                 root_causes=(RootCauseCode.RUNNER_OPTIONS_DRIFT,),
                 summary=(
-                    f"Prefix text matched byte-for-byte, but runtime option(s) changed: "
-                    f"{keys_label}."
+                    f"Prefix text matched byte-for-byte, but runtime option(s) changed "
+                    f"or disabled caching: {keys_label}."
                 ),
-                recommendation=_runner_options_recommendation(changed_opt_keys),
+                recommendation=_runner_options_recommendation(opt_keys),
                 details=tuple(
                     f"{k}: {prev_opts.get(k, '<unset>')} -> {curr_opts.get(k, '<unset>')}"
-                    for k in changed_opt_keys
+                    for k in opt_keys
                 ),
                 seq_num=turn_b.seq_num,
                 compared_to_seq_num=turn_a.seq_num,
-                culprit_field=changed_opt_keys[0],
+                culprit_field=opt_keys[0],
+                evicted_tokens=evicted_tok,
             )
+
         if (
-            cached is not None
-            and prompt_toks is not None
+            prompt_toks is not None
             and prompt_toks >= effective_min
             and anthropic_opt_in_ok
-            and cache_drop
+            and (cache_drop or creation_spike)
         ):
             if high_load:
                 assert tel.load_duration_ms is not None
@@ -453,7 +572,8 @@ def diff_turns(
                     root_causes=(RootCauseCode.MODEL_UNLOADED_EVICTION,),
                     summary=(
                         f"Prefix matched byte-for-byte, but cached_tokens dropped to "
-                        f"{cached}/{expected_reusable} after {tel.load_duration_ms:.0f}ms load."
+                        f"{cached or 0}/{expected_reusable} after {tel.load_duration_ms:.0f}ms "
+                        "load."
                     ),
                     recommendation=(
                         "Increase Ollama keep_alive (e.g. keep_alive: '30m' or -1) to prevent "
@@ -466,27 +586,79 @@ def diff_turns(
                     seq_num=turn_b.seq_num,
                     compared_to_seq_num=turn_a.seq_num,
                     culprit_field="runtime.keep_alive",
+                    evicted_tokens=evicted_tok,
                 )
+
+            ts_a = _parse_utc_epoch(turn_a.timestamp_utc)
+            ts_b = _parse_utc_epoch(turn_b.timestamp_utc)
+            idle_seconds = (ts_b - ts_a) if (ts_a is not None and ts_b is not None) else None
+            expected_ttl = _expected_ttl_seconds(turn_b, ttl_seconds)
+            if idle_seconds is not None and idle_seconds > expected_ttl:
+                return DivergenceReport(
+                    turn_id=turn_b.turn_id,
+                    previous_turn_id=turn_a.turn_id,
+                    alignment=alignment,
+                    root_causes=(RootCauseCode.CACHE_TTL_EXPIRED,),
+                    summary=(
+                        f"Prefix matched byte-for-byte, but cache expired after "
+                        f"{idle_seconds:.0f}s idle (TTL={expected_ttl:.0f}s)."
+                    ),
+                    recommendation=(
+                        "Consider upgrading to a longer cache TTL (e.g. Anthropic 1h cache_control "
+                        "or OpenAI 24h retention) if idle pauses routinely exceed the current TTL."
+                    ),
+                    details=(
+                        f"idle_seconds={idle_seconds:.1f}",
+                        f"expected_ttl_seconds={expected_ttl:.0f}",
+                        f"backend_cached={cached}, expected>={expected_reusable}",
+                    ),
+                    seq_num=turn_b.seq_num,
+                    compared_to_seq_num=turn_a.seq_num,
+                    culprit_field="cache.ttl",
+                    evicted_tokens=evicted_tok,
+                )
+
+            if cached is not None:
+                return DivergenceReport(
+                    turn_id=turn_b.turn_id,
+                    previous_turn_id=turn_a.turn_id,
+                    alignment=alignment,
+                    root_causes=(RootCauseCode.SERVER_EVICTION_SUSPECTED,),
+                    summary=(
+                        f"Prefix matched byte-for-byte, yet backend cached only "
+                        f"{cached} of ~{expected_reusable} reusable tokens."
+                    ),
+                    recommendation=(
+                        "Check server KV-cache capacity (LRU eviction), TTL expiration, "
+                        "or routing affinity across backend replicas."
+                    ),
+                    details=(
+                        f"backend_cached={cached}, expected>={expected_reusable}",
+                        f"min_cacheable_tokens={effective_min}",
+                    ),
+                    seq_num=turn_b.seq_num,
+                    compared_to_seq_num=turn_a.seq_num,
+                    culprit_field="server.kv_cache",
+                    evicted_tokens=evicted_tok,
+                )
+
+        bp_findings, bp_culprit = _audit_anthropic_breakpoints(curr, [])
+        if bp_findings:
             return DivergenceReport(
                 turn_id=turn_b.turn_id,
                 previous_turn_id=turn_a.turn_id,
                 alignment=alignment,
-                root_causes=(RootCauseCode.SERVER_EVICTION_SUSPECTED,),
-                summary=(
-                    f"Prefix matched byte-for-byte, yet backend cached only "
-                    f"{cached} of ~{expected_reusable} reusable tokens."
-                ),
+                root_causes=(RootCauseCode.BREAKPOINT_MISCONFIGURED,),
+                summary=bp_findings[0],
                 recommendation=(
-                    "Check server KV-cache capacity (LRU eviction), TTL expiration, "
-                    "or routing affinity across backend replicas."
+                    "Keep <= 4 cache_control breakpoints per request and enable top-level "
+                    "automatic caching or place a trailing breakpoint after recent tool_result "
+                    "blocks."
                 ),
-                details=(
-                    f"backend_cached={cached}, expected>={expected_reusable}",
-                    f"min_cacheable_tokens={effective_min}",
-                ),
+                details=tuple(bp_findings),
                 seq_num=turn_b.seq_num,
                 compared_to_seq_num=turn_a.seq_num,
-                culprit_field="server.kv_cache",
+                culprit_field=bp_culprit,
             )
 
         return DivergenceReport(
@@ -585,6 +757,11 @@ def diff_turns(
         summary = "Request prefix bytes diverged from previous turn."
         recommendation = "Inspect diff snippets to stabilize the mutable prefix field."
 
+    bp_findings, _ = _audit_anthropic_breakpoints(curr, causes)
+    if bp_findings:
+        causes.append(RootCauseCode.BREAKPOINT_MISCONFIGURED)
+        details.extend(bp_findings)
+
     diff_before = _excerpt_around(prev.raw_prefix_bytes, alignment.first_divergent_byte)
     diff_after = _excerpt_around(curr.raw_prefix_bytes, alignment.first_divergent_byte)
 
@@ -640,6 +817,7 @@ class SessionAnalysis:
     root_cause_counts: tuple[tuple[RootCauseCode, int], ...]
     turn_reports: tuple[DivergenceReport, ...]
     healed_turns: int = 0
+    total_evicted_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -665,6 +843,7 @@ class SessionAnalysis:
             ],
             "turn_reports": [report.to_dict() for report in self.turn_reports],
             "healed_turns": self.healed_turns,
+            "total_evicted_tokens": self.total_evicted_tokens,
         }
 
 
@@ -674,6 +853,7 @@ def analyze_session(
     session_id: str | None = None,
     block_size: int = 16,
     min_cacheable_tokens: int | None = None,
+    ttl_seconds: int | None = None,
 ) -> SessionAnalysis:
     """Analyze an ordered sequence of captured turns in a session."""
     if block_size <= 0:
@@ -690,10 +870,16 @@ def analyze_session(
                 ordered[idx],
                 block_size=block_size,
                 min_cacheable_tokens=min_cacheable_tokens,
+                ttl_seconds=ttl_seconds,
             )
         )
 
     # Pass 2: detect interleaved background requests returning to an earlier ancestor
+    specific_eviction_causes = {
+        RootCauseCode.CACHE_TTL_EXPIRED,
+        RootCauseCode.MODEL_UNLOADED_EVICTION,
+        RootCauseCode.RUNNER_OPTIONS_DRIFT,
+    }
     for r_idx, report in enumerate(reports):
         turn_idx = r_idx + 1
         curr_turn = ordered[turn_idx]
@@ -714,13 +900,30 @@ def analyze_session(
                     curr_turn,
                     block_size=block_size,
                     min_cacheable_tokens=min_cacheable_tokens,
+                    ttl_seconds=ttl_seconds,
                 )
                 extra_causes = [
                     c
                     for c in anc_diff.root_causes
-                    if c not in (RootCauseCode.NONE, RootCauseCode.SYSTEM_PROMPT_SWAP)
+                    if c
+                    not in (
+                        RootCauseCode.NONE,
+                        RootCauseCode.SYSTEM_PROMPT_SWAP,
+                        RootCauseCode.SERVER_EVICTION_SUSPECTED,
+                    )
                 ]
                 merged_causes = (RootCauseCode.INTERLEAVED_REQUEST_EVICTION, *extra_causes)
+                evicted_tok = anc_diff.evicted_tokens
+                if (
+                    evicted_tok == 0
+                    and anc_diff.alignment.first_divergent_byte is None
+                    and not any(c in specific_eviction_causes for c in extra_causes)
+                ):
+                    prompt_tok = curr_turn.telemetry.prompt_tokens
+                    cached_tok = curr_turn.telemetry.cached_tokens
+                    if prompt_tok is not None and cached_tok is not None:
+                        base_tok = min(anc_turn.telemetry.prompt_tokens or prompt_tok, prompt_tok)
+                        evicted_tok = max(0, (base_tok // block_size) * block_size - cached_tok)
                 reports[r_idx] = replace(
                     anc_diff,
                     root_causes=merged_causes,
@@ -738,6 +941,7 @@ def analyze_session(
                         f"interleaved_turns=#{', #'.join(interleaved_seqs)}",
                         *anc_diff.details,
                     ),
+                    evicted_tokens=evicted_tok,
                 )
                 for mid_turn_idx in range(anc_idx + 1, turn_idx):
                     mid_r_idx = mid_turn_idx - 1
@@ -760,6 +964,7 @@ def analyze_session(
     reused_total = 0
     comparable_prior_total = 0
     wasted_total = 0
+    evicted_total = 0
     invalidated_blocks_total = 0
     cause_counter: Counter[RootCauseCode] = Counter()
 
@@ -773,6 +978,7 @@ def analyze_session(
             reused_total += reused_tokens
             comparable_prior_total += prev_tokens
         wasted_total += rep.alignment.wasted_recompute_tokens
+        evicted_total += rep.evicted_tokens
         invalidated_blocks_total += rep.alignment.invalidated_blocks
         for code in rep.root_causes:
             if code is not RootCauseCode.NONE:
@@ -833,6 +1039,7 @@ def analyze_session(
         root_cause_counts=tuple(cause_counter.most_common()),
         turn_reports=tuple(reports),
         healed_turns=sum(1 for t in ordered if t.healed),
+        total_evicted_tokens=evicted_total,
     )
 
 

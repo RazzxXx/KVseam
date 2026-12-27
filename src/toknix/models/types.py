@@ -40,6 +40,8 @@ class RootCauseCode(StrEnum):
     INTERLEAVED_REQUEST_EVICTION = "interleaved_request_eviction"
     MODEL_UNLOADED_EVICTION = "model_unloaded_eviction"
     RUNNER_OPTIONS_DRIFT = "runner_options_drift"
+    CACHE_TTL_EXPIRED = "cache_ttl_expired"
+    BREAKPOINT_MISCONFIGURED = "breakpoint_misconfigured"
     SERVER_EVICTION_SUSPECTED = "server_eviction_suspected"
     NONE = "none"
 
@@ -445,6 +447,7 @@ class DivergenceReport:
     culprit_field: str | None = None
     diff_snippet_before: str | None = None
     diff_snippet_after: str | None = None
+    evicted_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -460,6 +463,7 @@ class DivergenceReport:
             "culprit_field": self.culprit_field,
             "diff_snippet_before": self.diff_snippet_before,
             "diff_snippet_after": self.diff_snippet_after,
+            "evicted_tokens": self.evicted_tokens,
         }
 
 
