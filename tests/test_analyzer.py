@@ -460,3 +460,117 @@ def test_runner_options_drift_and_anthropic_section_order() -> None:
         cached_tokens=0,
     )
     assert diff_turns(an_same1, an_same2).root_causes == (RootCauseCode.SERVER_EVICTION_SUSPECTED,)
+
+
+def test_cache_ttl_expired_evicted_tokens_dedup_and_breakpoint_audit() -> None:
+    from dataclasses import replace
+
+    base_payload = {
+        "model": "claude-3-5-sonnet-20241022",
+        "cache_control": {"type": "ephemeral"},
+        "system": _pad("sys", 120),
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    t1 = replace(
+        _turn(
+            1,
+            base_payload,
+            provider=ProviderFormat.ANTHROPIC_MESSAGES,
+            endpoint="/v1/messages",
+            model="claude-3-5-sonnet-20241022",
+            prompt_tokens=2048,
+            cached_tokens=0,
+        ),
+        timestamp_utc="2026-12-27T00:00:00+00:00",
+    )
+    # 310s gap > 300s default 5m TTL -> CACHE_TTL_EXPIRED (no SERVER_EVICTION_SUSPECTED)
+    t2_expired = replace(
+        _turn(
+            2,
+            base_payload,
+            provider=ProviderFormat.ANTHROPIC_MESSAGES,
+            endpoint="/v1/messages",
+            model="claude-3-5-sonnet-20241022",
+            prompt_tokens=2048,
+            cached_tokens=0,
+        ),
+        timestamp_utc="2026-12-27T00:05:10+00:00",
+    )
+    rep_exp = diff_turns(t1, t2_expired, block_size=16)
+    assert rep_exp.root_causes == (RootCauseCode.CACHE_TTL_EXPIRED,)
+    assert rep_exp.evicted_tokens == 2048
+    assert RootCauseCode.SERVER_EVICTION_SUSPECTED not in rep_exp.root_causes
+
+    # 120s gap <= 300s -> NOT CACHE_TTL_EXPIRED
+    t2_fast = replace(t2_expired, timestamp_utc="2026-12-27T00:02:00+00:00")
+    assert diff_turns(t1, t2_fast, block_size=16).root_causes == (
+        RootCauseCode.SERVER_EVICTION_SUSPECTED,
+    )
+
+    # Interleaved eviction records evicted_tokens without SERVER_EVICTION_SUSPECTED duplicate
+    main_payload = {
+        "model": "llama3.1:8b",
+        "messages": [
+            {"role": "system", "content": _pad("main", 40)},
+            {"role": "user", "content": "q1"},
+        ],
+    }
+    aux_payload = {
+        "model": "llama3.1:8b",
+        "messages": [
+            {"role": "system", "content": "Write a 3-word title."},
+            {"role": "user", "content": "q1"},
+        ],
+    }
+    i1 = _turn(1, main_payload, prompt_tokens=160, cached_tokens=0)
+    i2 = _turn(2, aux_payload, prompt_tokens=32, cached_tokens=0)
+    i3 = _turn(3, main_payload, prompt_tokens=160, cached_tokens=0)
+    analysis = analyze_session([i1, i2, i3], block_size=16)
+    ret_rep = analysis.turn_reports[1]
+    assert ret_rep.root_causes == (RootCauseCode.INTERLEAVED_REQUEST_EVICTION,)
+    assert ret_rep.evicted_tokens == 160
+    assert analysis.total_evicted_tokens == 160
+
+    # BREAKPOINT_MISCONFIGURED: >4 breakpoints + trailing uncached tool_results
+    bp_payload = {
+        "model": "claude-3-5-sonnet-20241022",
+        "system": [
+            {"type": "text", "text": f"s{i}", "cache_control": {"type": "ephemeral"}}
+            for i in range(5)
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "a"},
+                    {"type": "tool_result", "tool_use_id": "2", "content": "b"},
+                ],
+            }
+        ],
+    }
+    b1 = _turn(
+        1,
+        bp_payload,
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+    )
+    b2 = _turn(
+        2,
+        bp_payload,
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-3-5-sonnet-20241022",
+    )
+    bp_rep = diff_turns(b1, b2)
+    assert RootCauseCode.BREAKPOINT_MISCONFIGURED in bp_rep.root_causes
+    assert any("max 4" in d for d in bp_rep.details)
+
+    # cache_prompt: false triggers RUNNER_OPTIONS_DRIFT
+    cp1 = _turn(1, {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    cp2 = _turn(
+        2,
+        {"model": "m", "cache_prompt": False, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert diff_turns(cp1, cp2).root_causes == (RootCauseCode.RUNNER_OPTIONS_DRIFT,)
+    assert "cache_prompt" in diff_turns(cp1, cp2).recommendation

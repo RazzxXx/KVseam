@@ -113,6 +113,9 @@ def test_html_report_self_contained_xss_safe_and_complete() -> None:
     assert len(data["turns"]) == 2
     assert data["simulation"]["tokens_rescued"] > 0
     assert "ESTIMATED_CHAR_HEURISTIC" in html
+    assert "Est. Cost & TTL Impact (5m vs 1h)" in html
+    assert "Local inference ($0 API cost" in html
+    assert "evicted=" in html
 
 
 def test_cli_report_command(tmp_path: Path) -> None:

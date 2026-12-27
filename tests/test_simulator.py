@@ -108,3 +108,72 @@ def test_simulator_rescues_volatile_system_tool_order_and_key_order() -> None:
         impacts.keys()
     )
     assert impacts["stabilize_volatile_system"].tokens_rescued > 0
+
+    # Local Ollama MUST return None for all USD estimates by default
+    assert sim.est_actual_cost_usd is None
+    assert sim.est_savings_usd is None
+    assert sim.ttl_simulation is not None
+    assert sim.ttl_simulation.recommendation == "not_applicable_local"
+
+    # Explicit --input-price override unlocks USD estimates even for local runs
+    sim_priced = simulate_what_if([t1, t2], block_size=16, input_price_per_mtok=2.0)
+    assert sim_priced.est_actual_cost_usd is not None
+    assert sim_priced.est_savings_usd is not None
+    assert sim_priced.est_savings_usd > 0
+
+
+def test_simulator_ttl_5m_vs_1h_upgrade_vs_stay() -> None:
+    def _claude_turn(seq: int, ts: str) -> CapturedTurn:
+        payload = {
+            "model": "claude-3-5-sonnet-20241022",
+            "system": " ".join(f"rule_{i}" for i in range(40)),
+            "messages": [{"role": "user", "content": "analyze"}],
+        }
+        raw = json.dumps(payload)
+        norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/messages")
+        return CapturedTurn(
+            turn_id=f"cl-{seq}",
+            session_id="cl-sess",
+            seq_num=seq,
+            timestamp_utc=ts,
+            provider=ProviderFormat.ANTHROPIC_MESSAGES,
+            endpoint="/v1/messages",
+            model="claude-3-5-sonnet-20241022",
+            ttft_ms=50.0,
+            total_latency_ms=120.0,
+            status_code=200,
+            streamed=True,
+            request_raw_json=raw,
+            normalized_payload=norm,
+            telemetry=CacheTelemetry(
+                prompt_tokens=4000,
+                cached_tokens=0,
+                completion_tokens=10,
+                token_count_mode=TokenCountMode.BACKEND_REPORTED,
+            ),
+        )
+
+    # Repeated 10-minute idle gaps -> 1h TTL avoids rewrites and saves money
+    slow_turns = [
+        _claude_turn(1, "2026-12-27T00:00:00+00:00"),
+        _claude_turn(2, "2026-12-27T00:10:00+00:00"),
+        _claude_turn(3, "2026-12-27T00:20:00+00:00"),
+        _claude_turn(4, "2026-12-27T00:30:00+00:00"),
+    ]
+    sim_slow = simulate_what_if(slow_turns, block_size=16)
+    assert sim_slow.ttl_simulation is not None
+    assert sim_slow.ttl_simulation.pauses_between_5m_and_1h == 3
+    assert sim_slow.ttl_simulation.recommendation == "upgrade_1h"
+    assert sim_slow.ttl_simulation.est_savings_1h_usd is not None
+    assert sim_slow.ttl_simulation.est_savings_1h_usd > 0
+
+    # Rapid session (<5m gaps) -> 5m TTL is strictly cheaper
+    fast_turns = [
+        _claude_turn(1, "2026-12-27T00:00:00+00:00"),
+        _claude_turn(2, "2026-12-27T00:00:30+00:00"),
+        _claude_turn(3, "2026-12-27T00:01:00+00:00"),
+    ]
+    sim_fast = simulate_what_if(fast_turns, block_size=16)
+    assert sim_fast.ttl_simulation is not None
+    assert sim_fast.ttl_simulation.pauses_between_5m_and_1h == 0
+    assert sim_fast.ttl_simulation.recommendation == "stay_5m"

@@ -103,10 +103,15 @@ def test_cli_analyze_diff_simulate_and_gate_fail(tmp_path: Path) -> None:
     assert "Before:" in res_diff.output
     assert "After:" in res_diff.output
 
-    res_sim = runner.invoke(cli_app, ["simulate", str(db_file), "--json"])
+    res_sim = runner.invoke(
+        cli_app,
+        ["simulate", str(db_file), "--input-price", "3.0", "--ttl-seconds", "300", "--json"],
+    )
     assert res_sim.exit_code == 0
     sim_data = json.loads(res_sim.output)
     assert sim_data["tokens_rescued"] > 0
+    assert sim_data["est_savings_usd"] is not None
+    assert sim_data["est_savings_usd"] > 0
 
     res_gate = runner.invoke(
         cli_app,
