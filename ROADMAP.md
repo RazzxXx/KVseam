@@ -39,3 +39,13 @@ Seis hitos completados para llevar `toknix` de arena a release público `v0.3.0`
 - [x] Live demo autocontenido en `docs/demo/index.html` y workflow `.github/workflows/pages.yml`.
 - [x] `README.md` de lanzamiento con benchmarks reales en Ollama `0.40.25` (`qwen2.5:3b`) y snippet CI fork-safe.
 - [x] Bump de versión a `0.3.0` y `./tools/gate.sh` en verde.
+
+## Hito 7 — Cobertura Total (Gemini + Contratos 2026) y Seguridad Query-String (`v0.4.0`)
+- [x] Soporte nativo Google Gemini (`:generateContent` y `:streamGenerateContent`) + redacción de `?key=` y `x-goog-api-key`.
+- [x] Contratos 2026 OpenAI (`prompt_cache_*`), `llama.cpp` (`cache_prompt`, `id_slot`) y metadata de breakpoints Anthropic (`SCHEMA_VERSION = 4`).
+- [x] Mock upstream Gemini + reloj TTL configurable y `toknix doctor --provider gemini`.
+
+## Hito 8 — Cerebro Forense 2.0: TTL Expiry, Breakpoint Audit y Simulador Económico (`v0.4.0`)
+- [x] `CACHE_TTL_EXPIRED`, `BREAKPOINT_MISCONFIGURED`, `evicted_tokens` y deduplicación sin `SERVER_EVICTION_SUSPECTED` redundante.
+- [x] `pricing.py` fechado y simulador económico + TTL `5m` vs `1h` (sin inventar USD en local).
+- [x] Integración en `analyze`, `diff`, `simulate`, `report` HTML, `gate` Markdown y `./tools/gate.sh` en verde.
