@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -27,7 +28,7 @@ from toknix.proxy import (
     run_doctor_probe,
     run_wrapped_command,
 )
-from toknix.report import write_xray_report
+from toknix.report import render_gate_markdown, write_xray_report
 
 app = typer.Typer(
     name="toknix",
@@ -59,11 +60,13 @@ def main(
 def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
     """Render a concise startup banner showing proxy endpoints and usage hints."""
     local_base = f"http://{config.host}:{config.port}"
+    heal_line = "[green]enabled[/green]" if config.heal else "disabled"
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
         f"[bold]Upstream:[/bold]     {config.upstream_url}\n"
         f"[bold]SQLite DB:[/bold]    {config.db_path}\n"
-        f"[bold]Session ID:[/bold]   {config.session_id}\n\n"
+        f"[bold]Session ID:[/bold]   {config.session_id}\n"
+        f"[bold]Auto-Heal:[/bold]    {heal_line}\n\n"
         f"[dim]Point your client at Toknix:[/dim]\n"
         f"  OPENAI_BASE_URL={local_base}/v1\n"
         f"  ANTHROPIC_BASE_URL={local_base}"
@@ -81,11 +84,12 @@ def render_turn_summary(turn: CapturedTurn, console: Console) -> None:
     metric_tag = f"{ratio * 100:.0f}%" if ratio is not None else tel.token_count_mode.value
     mode_tag = "sse" if turn.streamed else "json"
     model_str = turn.model or "-"
+    heal_tag = f" [green][healed:{','.join(turn.heal_actions)}][/green]" if turn.healed else ""
     err_suffix = f" [yellow]fail-open({turn.proxy_error})[/yellow]" if turn.proxy_error else ""
     console.print(
         f"[bold]#{turn.seq_num}[/bold] [{turn.status_code}] {turn.provider.value} "
         f"{model_str} ({mode_tag}) ttft={ttft_str} total={turn.total_latency_ms:.1f}ms "
-        f"cache={cached_str}/{prompt_str} [{metric_tag}]{err_suffix}"
+        f"cache={cached_str}/{prompt_str} [{metric_tag}]{heal_tag}{err_suffix}"
     )
 
 
@@ -110,6 +114,16 @@ def proxy_cmd(
         "--session",
         help="Session identifier (defaults to UTC timestamped id).",
     ),
+    heal: Annotated[
+        bool,
+        typer.Option(
+            "--heal",
+            help=(
+                "Opt-in safe normalization "
+                "(sort tools, canonicalize schemas, preserve breakpoints)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run the fail-open HTTP/SSE capture proxy in front of an LLM upstream."""
     session_id = session or f"sess-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
@@ -125,6 +139,7 @@ def proxy_cmd(
         db_path=db,
         session_id=session_id,
         on_turn_captured=_on_turn,
+        heal=heal,
     )
     render_proxy_banner(config, console)
     proxy_app = create_proxy_app(config)
@@ -176,7 +191,8 @@ def analyze_cmd(
         f"[bold]Wasted Prefill:[/bold]    {analysis.wasted_recompute_tokens} tokens "
         f"({analysis.invalidated_blocks} invalidated blocks @ {analysis.block_size} tok/blk)\n"
         f"[bold]TTFT p50 / p95:[/bold]    {_fmt_ms(analysis.ttft_p50_ms)} / "
-        f"{_fmt_ms(analysis.ttft_p95_ms)}"
+        f"{_fmt_ms(analysis.ttft_p95_ms)}\n"
+        f"[bold]Healed Turns:[/bold]      {analysis.healed_turns}"
     )
     console.print(Panel(summary_body, title="toknix analyze", border_style="cyan"))
 
@@ -312,6 +328,17 @@ def gate_cmd(
     block_size: Annotated[
         int, typer.Option("--block-size", help="KV-cache block size in tokens.")
     ] = 16,
+    github_summary: Annotated[
+        bool,
+        typer.Option(
+            "--github-summary",
+            help="Append a fork-safe Markdown summary to GITHUB_STEP_SUMMARY if set.",
+        ),
+    ] = False,
+    markdown_out: Annotated[
+        Path | None,
+        typer.Option("--markdown-out", help="Write the Markdown gate summary to a local file."),
+    ] = None,
 ) -> None:
     """Enforce deterministic CI thresholds on KV-cache prefix reuse and tool drift."""
     try:
@@ -321,6 +348,7 @@ def gate_cmd(
         raise typer.Exit(code=1) from exc
 
     analysis = analyze_session(turns, session_id=resolved_session, block_size=block_size)
+    simulation = simulate_what_if(turns, session_id=resolved_session, block_size=block_size)
     console = Console()
     failures: list[str] = []
 
@@ -336,6 +364,34 @@ def gate_cmd(
     ]
     if max_tool_drift is not None and len(tool_drift_turns) > max_tool_drift:
         failures.append(f"tool_drift_events {len(tool_drift_turns)} > threshold {max_tool_drift}")
+
+    passed = not failures
+    if github_summary or markdown_out is not None:
+        md = render_gate_markdown(
+            analysis,
+            simulation,
+            passed=passed,
+            failures=failures,
+            min_prefix_reuse=min_prefix_reuse,
+            max_tool_drift=max_tool_drift,
+        )
+        if markdown_out is not None:
+            markdown_out.parent.mkdir(parents=True, exist_ok=True)
+            markdown_out.write_text(md, encoding="utf-8")
+        if github_summary:
+            summary_path_str = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary_path_str:
+                summary_path = Path(summary_path_str)
+                summary_path.parent.mkdir(parents=True, exist_ok=True)
+                with summary_path.open("a", encoding="utf-8") as fh:
+                    fh.write(md)
+                    if not md.endswith("\n"):
+                        fh.write("\n")
+            else:
+                typer.echo(
+                    "Warning: --github-summary requested but GITHUB_STEP_SUMMARY is not set.",
+                    err=True,
+                )
 
     if failures:
         console.print("[bold red]GATE FAILED[/bold red]")
@@ -397,6 +453,16 @@ def wrap_cmd(
         str | None,
         typer.Option("--session", help="Session ID (defaults to UTC timestamped id)."),
     ] = None,
+    heal: Annotated[
+        bool,
+        typer.Option(
+            "--heal",
+            help=(
+                "Opt-in safe normalization "
+                "(sort tools, canonicalize schemas, preserve breakpoints)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run a command with LLM env vars routed through an ephemeral local Toknix proxy."""
     command = list(ctx.args)
@@ -422,6 +488,7 @@ def wrap_cmd(
         db_path=db,
         session_id=session_id,
         on_turn_captured=_on_turn,
+        heal=heal,
     )
     rc = run_wrapped_command(command, config)
     if captured_count > 0:
