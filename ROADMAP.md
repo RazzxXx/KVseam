@@ -1,6 +1,6 @@
-# ROADMAP — MVP
+# ROADMAP — MVP & v0.3.0
 
-Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
+Seis hitos completados para llevar `toknix` de arena a release público `v0.3.0`.
 
 ## Hito 1 — Modelos + SQLite Store
 - [x] Definir modelos de dominio en `src/toknix/models/` usando `stdlib` (`dataclasses`).
@@ -28,3 +28,14 @@ Cuatro hitos cortos para llevar `toknix` de arena a MVP funcional.
 - [x] Suite reproducible de benchmark con mock/upstream documentada en `benchmarks/README.md`.
 - [x] Actualización de `README.md` con quickstart real verificado.
 - [x] `./tools/gate.sh` en verde.
+
+## Hito 5 — Física Real de Proveedores + Cura Activa `--heal` + CI Fork-Safe
+- [x] Orden real Anthropic (`tools -> system -> messages`), `cache_control` top-level y `RUNNER_OPTIONS_DRIFT` (`SCHEMA_VERSION = 3`).
+- [x] Modo opt-in fail-open `--heal` con preservación estricta de breakpoints `cache_control` en Anthropic.
+- [x] Resumen Markdown fork-safe en `toknix gate` (`--github-summary`, `--markdown-out`).
+- [x] Tests unitarios y E2E en verde (`./tools/gate.sh`).
+
+## Hito 6 — Launch Readiness (`v0.3.0`)
+- [x] Live demo autocontenido en `docs/demo/index.html` y workflow `.github/workflows/pages.yml`.
+- [x] `README.md` de lanzamiento con benchmarks reales en Ollama `0.40.25` (`qwen2.5:3b`) y snippet CI fork-safe.
+- [x] Bump de versión a `0.3.0` y `./tools/gate.sh` en verde.
