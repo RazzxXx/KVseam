@@ -743,18 +743,11 @@ def analyze_session(
                     mid_r_idx = mid_turn_idx - 1
                     mid_rep = reports[mid_r_idx]
                     if RootCauseCode.SYSTEM_PROMPT_SWAP in mid_rep.root_causes:
-                        new_mid_causes = tuple(
-                            RootCauseCode.INTERLEAVED_REQUEST_EVICTION
-                            if c is RootCauseCode.SYSTEM_PROMPT_SWAP
-                            else c
-                            for c in mid_rep.root_causes
-                        )
                         reports[mid_r_idx] = replace(
                             mid_rep,
-                            root_causes=new_mid_causes,
                             summary=(
-                                f"Interleaved request with different system prompt between "
-                                f"#{anc_turn.seq_num} and #{curr_turn.seq_num}."
+                                f"Auxiliary request with different system prompt interrupted "
+                                f"#{anc_turn.seq_num} -> #{curr_turn.seq_num}."
                             ),
                             recommendation=(
                                 "Isolate auxiliary background requests onto a dedicated "

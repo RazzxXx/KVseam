@@ -161,9 +161,9 @@ def test_interleaved_title_generator_eviction_not_false_double_swap() -> None:
         },
     )
     analysis = analyze_session([t1, t2, t3], block_size=16)
-    assert RootCauseCode.INTERLEAVED_REQUEST_EVICTION in analysis.turn_reports[0].root_causes
+    assert RootCauseCode.SYSTEM_PROMPT_SWAP in analysis.turn_reports[0].root_causes
+    assert RootCauseCode.INTERLEAVED_REQUEST_EVICTION not in analysis.turn_reports[0].root_causes
     assert RootCauseCode.INTERLEAVED_REQUEST_EVICTION in analysis.turn_reports[1].root_causes
-    assert RootCauseCode.SYSTEM_PROMPT_SWAP not in analysis.turn_reports[0].root_causes
     assert RootCauseCode.SYSTEM_PROMPT_SWAP not in analysis.turn_reports[1].root_causes
     assert analysis.turn_reports[1].compared_to_seq_num == 1
 
