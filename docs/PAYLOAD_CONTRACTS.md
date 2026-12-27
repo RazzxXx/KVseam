@@ -19,9 +19,10 @@ Orden real por proveedor:
 - **OpenAI Chat / Responses / Ollama:** `SYS: -> TOOL: -> MSG:`.
 
 Opciones de ejecución monitoreadas en `runtime_options` (`RUNNER_OPTIONS_DRIFT`):
-- **Ollama:** `options.num_ctx`, `options.num_gpu`, `keep_alive`.
+- **Ollama / `llama.cpp`:** `options.num_ctx`, `options.num_gpu`, `keep_alive`, `cache_prompt`, `id_slot`.
 - **Anthropic:** `tool_choice`, `thinking`, `effort`, `output_config.effort`.
-- **OpenAI:** `tool_choice`, `response_format_hash` (SHA-256 canónico).
+- **OpenAI (2026):** `tool_choice`, `response_format_hash` (SHA-256 canónico), `prompt_cache_key`, `prompt_cache_retention` (`in_memory`/`24h`), `prompt_cache_options`.
+- **Google Gemini:** `cached_content`, `tool_config`.
 
 Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools` (en el mismo orden) y los mensajes previos, y únicamente agrega mensajes al final, `turn_n1.raw_prefix_bytes.startswith(turn_n.raw_prefix_bytes)` es `True` byte-a-byte.
 
@@ -81,6 +82,8 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
 - **Request payload:**
   - `system_blocks`: `system` como string o lista de bloques (preservando `cache_control.type`, por ejemplo `"ephemeral"`).
   - `has_cache_control`: `true` si existe `cache_control` en la raíz del payload (*automatic caching*), en `system`, en `tools` o en bloques de `messages`.
+  - `cache_breakpoints`: lista ordenada de `{location, cache_type, ttl}` (`top_level`, `tools[i]`, `system[i]`, `messages[i]`, `messages[i].content[j]`; `ttl` default `"5m"` o `"1h"`). Límite duro de Anthropic: `4` breakpoints.
+  - `uncached_trailing_tool_results`: número de bloques `tool_result` posteriores al último breakpoint cuando no existe `cache_control` en la raíz.
   - `tools`: arreglo `tools` con `name`, `description` e `input_schema` canonicalizado en `parameters_canonical_json`.
   - Orden en `raw_prefix_bytes`: **`tools -> system -> messages`**.
   - `messages`: arreglo `messages` con `role` y `content` (string o lista ordenada de bloques `text`, `tool_use`, `tool_result`, etc.).
@@ -111,3 +114,22 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
   - `eval_count` -> `completion_tokens`
   - `load_duration` (ns) -> `load_duration_ms = load_duration / 1e6` (para detectar descargas del modelo por `keep_alive`)
   - `prompt_eval_duration` (ns) -> `prompt_eval_duration_ms = prompt_eval_duration / 1e6`
+
+---
+
+## Google Gemini (`*:generateContent` / `*:streamGenerateContent`)
+
+- **Detección:** path termina en `:generateContent` o `:streamGenerateContent` (ignorando query string), o fallback por clave `contents` sin `messages`.
+- **Modelo:** extraído de `/models/<model>:(stream)?generateContent` si no viene en el cuerpo JSON.
+- **Request payload:**
+  - `system_blocks`: `systemInstruction` / `system_instruction` (`parts[].text` o string).
+  - `tools`: `tools[].functionDeclarations` / `function_declarations` y built-ins (preservando `raw_schema_hash` con `sort_keys=False`).
+  - `messages`: `contents[]` (`role` + `parts[]`, incluyendo `text`, `functionCall` y `functionResponse`).
+  - `runtime_options`: `cachedContent` / `cached_content` y `toolConfig` / `tool_config`.
+- **Response / SSE chunks:**
+  - TTFT útil en SSE: primer chunk con `candidates[].content.parts[]` conteniendo `text` o `functionCall` no vacíos.
+- **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
+  - `usageMetadata.promptTokenCount` -> `prompt_tokens`
+  - `usageMetadata.cachedContentTokenCount` -> `cached_tokens` (permanece `null` si no viene reportado)
+  - `usageMetadata.candidatesTokenCount` (+ `thoughtsTokenCount` si aplica) -> `completion_tokens`
+- **Seguridad de proxy:** `?key=`, `?api_key=`, `?token=` y el header `x-goog-api-key` se reenvían únicamente en vuelo y se redactan como `REDACTED` antes de persistir en SQLite o JSONL.

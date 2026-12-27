@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from urllib.parse import parse_qsl, urlencode
 
 import httpx
 from starlette.applications import Starlette
@@ -47,6 +49,26 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 _ALL_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
+_SENSITIVE_QUERY_PARAMS = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "auth", "secret"}
+)
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret)=)([^&\s'\"]+)"
+)
+
+
+def _sanitize_endpoint_for_storage(path: str, query: str) -> str:
+    if not query:
+        return path
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if not pairs:
+        return path
+    sanitized = [(k, "REDACTED" if k.lower() in _SENSITIVE_QUERY_PARAMS else v) for k, v in pairs]
+    return f"{path}?{urlencode(sanitized)}"
+
+
+def _redact_secret_query(text: str) -> str:
+    return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", text)
 
 
 def _build_target_url(upstream_url: str, path: str, query: str) -> str:
@@ -229,7 +251,7 @@ def create_proxy_app(
             request_raw_json=raw_body.decode("utf-8", errors="replace"),
             normalized_payload=normalized,
             telemetry=final_telemetry,
-            proxy_error="; ".join(proxy_errors) if proxy_errors else None,
+            proxy_error=(_redact_secret_query("; ".join(proxy_errors)) if proxy_errors else None),
             healed=healed,
             heal_actions=heal_actions,
         )
@@ -249,6 +271,7 @@ def create_proxy_app(
     async def proxy_endpoint(request: Request) -> Response:
         endpoint = request.url.path or "/"
         query = request.url.query
+        stored_endpoint = _sanitize_endpoint_for_storage(endpoint, query)
         target_url = _build_target_url(config.upstream_url, endpoint, query)
         raw_body = await request.body()
         req_headers = _filter_headers(request.headers)
@@ -300,7 +323,7 @@ def create_proxy_app(
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.RequestError as exc:
             return JSONResponse(
-                {"error": "upstream_unavailable", "detail": str(exc)},
+                {"error": "upstream_unavailable", "detail": _redact_secret_query(str(exc))},
                 status_code=502,
             )
 
@@ -355,7 +378,7 @@ def create_proxy_app(
                             content_ttft_ms if content_ttft_ms is not None else first_chunk_ms
                         )
                         await _persist_turn(
-                            endpoint=endpoint,
+                            endpoint=stored_endpoint,
                             raw_body=outbound_body,
                             normalized=normalized,
                             provider=provider,
@@ -391,7 +414,7 @@ def create_proxy_app(
             except Exception as exc:
                 proxy_errors.append(f"extract_telemetry:{type(exc).__name__}: {exc}")
             await _persist_turn(
-                endpoint=endpoint,
+                endpoint=stored_endpoint,
                 raw_body=outbound_body,
                 normalized=normalized,
                 provider=provider,

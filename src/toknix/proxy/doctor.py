@@ -64,6 +64,8 @@ def _resolve_provider(upstream_url: str, provider: str) -> ProviderFormat:
         return ProviderFormat.OLLAMA_CHAT
     if normalized == "anthropic":
         return ProviderFormat.ANTHROPIC_MESSAGES
+    if normalized == "gemini":
+        return ProviderFormat.GEMINI_GENERATE
     if normalized == "openai":
         return ProviderFormat.OPENAI_CHAT
     low = upstream_url.lower()
@@ -71,6 +73,8 @@ def _resolve_provider(upstream_url: str, provider: str) -> ProviderFormat:
         return ProviderFormat.OLLAMA_CHAT
     if "anthropic" in low or low.endswith("/messages"):
         return ProviderFormat.ANTHROPIC_MESSAGES
+    if "googleapis.com" in low or "generativelanguage" in low or ":generatecontent" in low:
+        return ProviderFormat.GEMINI_GENERATE
     return ProviderFormat.OPENAI_CHAT
 
 
@@ -122,6 +126,16 @@ def _build_probe_payload(
                 "messages": [{"role": "user", "content": user_suffix}],
             },
         )
+    if provider is ProviderFormat.GEMINI_GENERATE:
+        return (
+            f"/v1beta/models/{model}:generateContent",
+            headers,
+            {
+                "systemInstruction": {"parts": [{"text": prefix_text}]},
+                "contents": [{"role": "user", "parts": [{"text": user_suffix}]}],
+                "generationConfig": {"maxOutputTokens": 16, "temperature": 0},
+            },
+        )
     return (
         "/v1/chat/completions",
         headers,
@@ -154,7 +168,9 @@ async def arun_doctor_probe(
         else (
             "claude-3-5-sonnet-20241022"
             if resolved is ProviderFormat.ANTHROPIC_MESSAGES
-            else "gpt-4o-mini"
+            else (
+                "gemini-2.5-flash" if resolved is ProviderFormat.GEMINI_GENERATE else "gpt-4o-mini"
+            )
         )
     )
     prefix_text = " ".join(f"toknix_probe_{i}" for i in range(max(16, prefix_tokens)))
@@ -212,12 +228,18 @@ async def arun_doctor_probe(
         if resolved is ProviderFormat.OPENAI_CHAT:
             diagnostics.append(
                 "Backend omitted cached token telemetry. On vLLM, start the server with "
-                "--enable-prompt-tokens-details; on llama-server, ensure timings are enabled."
+                "--enable-prompt-tokens-details; on llama-server, send cache_prompt=true and "
+                "ensure timings are enabled; on OpenAI, keep prompt_cache_key stable."
             )
         elif resolved is ProviderFormat.OLLAMA_CHAT:
             diagnostics.append(
                 "Ollama response did not include prompt_eval_cached_count or timings.cache_n. "
                 "Upgrade Ollama or use timings-capable endpoints to observe exact cache hits."
+            )
+        elif resolved is ProviderFormat.GEMINI_GENERATE:
+            diagnostics.append(
+                "Gemini response omitted usageMetadata.cachedContentTokenCount. Verify implicit "
+                "caching threshold or pass an explicit cachedContent resource."
             )
         else:
             diagnostics.append(
@@ -238,12 +260,19 @@ async def arun_doctor_probe(
         elif resolved is ProviderFormat.OPENAI_CHAT and prefix_tokens < 1024:
             diagnostics.append(
                 "No cache hit observed; OpenAI automatic prefix caching activates at >= 1024 "
-                "prompt tokens (local engines like llama.cpp/vLLM cache shorter prefixes)."
+                "prompt tokens (pass a stable prompt_cache_key; local llama.cpp/vLLM require "
+                "cache_prompt=true and cache shorter prefixes)."
+            )
+        elif resolved is ProviderFormat.GEMINI_GENERATE and prefix_tokens < 1024:
+            diagnostics.append(
+                "No cache hit observed; Gemini implicit/explicit context caching typically "
+                "requires >= 1024-2048 tokens (re-run with --prefix-tokens 2100)."
             )
         else:
             diagnostics.append(
                 "Cache telemetry is present, but turn 2 reported cached_tokens=0. "
-                "Check server prefix-caching flags and KV-cache capacity."
+                "Check server prefix-caching flags (e.g. cache_prompt=true on llama.cpp), "
+                "prompt_cache_key stability, and KV-cache capacity."
             )
 
     if (

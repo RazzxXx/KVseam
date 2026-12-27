@@ -512,7 +512,7 @@ def doctor_cmd(
     ] = None,
     provider: Annotated[
         str,
-        typer.Option("--provider", help="Provider format: auto|ollama|openai|anthropic."),
+        typer.Option("--provider", help="Provider format: auto|ollama|openai|anthropic|gemini."),
     ] = "auto",
     prefix_tokens: Annotated[
         int,
