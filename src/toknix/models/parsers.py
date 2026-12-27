@@ -547,6 +547,8 @@ def _extract_runtime_options(
             opts["cache_prompt"] = canonical_json(data["cache_prompt"])
         if data.get("id_slot") is not None:
             opts["id_slot"] = canonical_json(data["id_slot"])
+        if data.get("cache_salt") is not None:
+            opts["cache_salt"] = canonical_json(data["cache_salt"])
     elif provider is ProviderFormat.ANTHROPIC_MESSAGES:
         if data.get("tool_choice") is not None:
             opts["tool_choice"] = canonical_json(data["tool_choice"])
@@ -554,6 +556,8 @@ def _extract_runtime_options(
             opts["thinking"] = canonical_json(data["thinking"])
         if data.get("effort") is not None:
             opts["effort"] = canonical_json(data["effort"])
+        if data.get("speed") is not None:
+            opts["speed"] = canonical_json(data["speed"])
         out_cfg = data.get("output_config")
         if isinstance(out_cfg, dict) and out_cfg.get("effort") is not None:
             opts["output_config.effort"] = canonical_json(out_cfg["effort"])
@@ -572,6 +576,13 @@ def _extract_runtime_options(
             opts["cache_prompt"] = canonical_json(data["cache_prompt"])
         if data.get("id_slot") is not None:
             opts["id_slot"] = canonical_json(data["id_slot"])
+        if data.get("cache_salt") is not None:
+            opts["cache_salt"] = canonical_json(data["cache_salt"])
+        if (
+            provider is ProviderFormat.OPENAI_RESPONSES
+            and data.get("previous_response_id") is not None
+        ):
+            opts["previous_response_id"] = canonical_json(data["previous_response_id"])
     elif provider is ProviderFormat.GEMINI_GENERATE:
         cached_content = data.get("cachedContent", data.get("cached_content"))
         if cached_content is not None:
@@ -584,6 +595,8 @@ def _extract_runtime_options(
             opts["cache_prompt"] = canonical_json(data["cache_prompt"])
         if data.get("id_slot") is not None:
             opts["id_slot"] = canonical_json(data["id_slot"])
+        if data.get("cache_salt") is not None:
+            opts["cache_salt"] = canonical_json(data["cache_salt"])
     return tuple(sorted(opts.items()))
 
 
@@ -898,6 +911,14 @@ def _extract_from_anthropic_usage(usage: dict[str, Any]) -> CacheTelemetry | Non
     cache_read = _as_non_neg_int(usage.get("cache_read_input_tokens"))
     cache_create = _as_non_neg_int(usage.get("cache_creation_input_tokens"))
     output_tokens = _as_non_neg_int(usage.get("output_tokens"))
+    cache_create_obj = usage.get("cache_creation")
+    cache_create_5m: int | None = None
+    cache_create_1h: int | None = None
+    if isinstance(cache_create_obj, dict):
+        cache_create_5m = _as_non_neg_int(cache_create_obj.get("ephemeral_5m_input_tokens"))
+        cache_create_1h = _as_non_neg_int(cache_create_obj.get("ephemeral_1h_input_tokens"))
+    if cache_create is None and (cache_create_5m is not None or cache_create_1h is not None):
+        cache_create = (cache_create_5m or 0) + (cache_create_1h or 0)
 
     if (
         input_tokens is None
@@ -918,6 +939,8 @@ def _extract_from_anthropic_usage(usage: dict[str, Any]) -> CacheTelemetry | Non
         completion_tokens=output_tokens,
         token_count_mode=TokenCountMode.BACKEND_REPORTED,
         raw_usage_json=canonical_json(usage),
+        cache_creation_5m_tokens=cache_create_5m,
+        cache_creation_1h_tokens=cache_create_1h,
     )
 
 
@@ -1055,6 +1078,8 @@ class SSETelemetryAccumulator:
         self._prompt_tokens: int | None = None
         self._cached_tokens: int | None = None
         self._cache_creation_tokens: int | None = None
+        self._cache_creation_5m_tokens: int | None = None
+        self._cache_creation_1h_tokens: int | None = None
         self._completion_tokens: int | None = None
         self._anthropic_input_tokens: int | None = None
         self._load_duration_ms: float | None = None
@@ -1111,6 +1136,8 @@ class SSETelemetryAccumulator:
             raw_usage_json=canonical_json(self._raw_events) if self._raw_events else None,
             load_duration_ms=self._load_duration_ms,
             prompt_eval_duration_ms=self._prompt_eval_duration_ms,
+            cache_creation_5m_tokens=self._cache_creation_5m_tokens,
+            cache_creation_1h_tokens=self._cache_creation_1h_tokens,
         )
 
     def _process_line(self, line: str) -> bool:
@@ -1220,6 +1247,14 @@ class SSETelemetryAccumulator:
         read = _as_non_neg_int(usage.get("cache_read_input_tokens"))
         create = _as_non_neg_int(usage.get("cache_creation_input_tokens"))
         out = _as_non_neg_int(usage.get("output_tokens"))
+        cache_create_obj = usage.get("cache_creation")
+        c5m: int | None = None
+        c1h: int | None = None
+        if isinstance(cache_create_obj, dict):
+            c5m = _as_non_neg_int(cache_create_obj.get("ephemeral_5m_input_tokens"))
+            c1h = _as_non_neg_int(cache_create_obj.get("ephemeral_1h_input_tokens"))
+        if create is None and (c5m is not None or c1h is not None):
+            create = (c5m or 0) + (c1h or 0)
         if inp is None and read is None and create is None and out is None:
             return
         self._has_metrics = True
@@ -1230,6 +1265,10 @@ class SSETelemetryAccumulator:
             self._cached_tokens = read
         if create is not None:
             self._cache_creation_tokens = create
+        if c5m is not None:
+            self._cache_creation_5m_tokens = c5m
+        if c1h is not None:
+            self._cache_creation_1h_tokens = c1h
         if out is not None:
             self._completion_tokens = out
 

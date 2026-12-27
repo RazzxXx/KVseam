@@ -21,7 +21,7 @@ from toknix.models import (
     canonical_json,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS turns (
     heal_actions_json TEXT,
     cache_breakpoint_count INTEGER NOT NULL DEFAULT 0,
     redacted INTEGER NOT NULL DEFAULT 0,
+    cache_creation_5m_tokens INTEGER,
+    cache_creation_1h_tokens INTEGER,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     UNIQUE (session_id, seq_num)
 );
@@ -98,6 +100,8 @@ def _row_to_turn(row: sqlite3.Row) -> CapturedTurn:
             if row["prompt_eval_duration_ms"] is None
             else float(row["prompt_eval_duration_ms"])
         ),
+        cache_creation_5m_tokens=row["cache_creation_5m_tokens"],
+        cache_creation_1h_tokens=row["cache_creation_1h_tokens"],
     )
     heal_raw = row["heal_actions_json"]
     heal_actions = tuple(str(a) for a in json.loads(heal_raw)) if heal_raw else ()
@@ -199,6 +203,14 @@ class SessionStore:
                 if "redacted" not in existing_cols:
                     self._conn.execute(
                         "ALTER TABLE turns ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "cache_creation_5m_tokens" not in existing_cols:
+                    self._conn.execute(
+                        "ALTER TABLE turns ADD COLUMN cache_creation_5m_tokens INTEGER"
+                    )
+                if "cache_creation_1h_tokens" not in existing_cols:
+                    self._conn.execute(
+                        "ALTER TABLE turns ADD COLUMN cache_creation_1h_tokens INTEGER"
                     )
                 row = self._conn.execute(
                     "SELECT MAX(version) AS version FROM schema_version"
@@ -353,10 +365,10 @@ class SessionStore:
                     token_count_mode, request_raw_json, normalized_payload_json,
                     raw_usage_json, proxy_error, load_duration_ms, prompt_eval_duration_ms,
                     runtime_options_json, healed, heal_actions_json, cache_breakpoint_count,
-                    redacted
+                    redacted, cache_creation_5m_tokens, cache_creation_1h_tokens
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?, ?
                 )
                 """,
                 (
@@ -388,6 +400,8 @@ class SessionStore:
                     heal_actions_json,
                     cache_bp_count,
                     1 if stored.redacted else 0,
+                    tel.cache_creation_5m_tokens,
+                    tel.cache_creation_1h_tokens,
                 ),
             )
             return stored

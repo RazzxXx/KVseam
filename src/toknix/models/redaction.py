@@ -48,7 +48,9 @@ _VOLATILE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
 )
 
-_SENSITIVE_RUNTIME_OPTION_KEYS = frozenset({"prompt_cache_key", "cached_content"})
+_SENSITIVE_RUNTIME_OPTION_KEYS = frozenset(
+    {"prompt_cache_key", "cached_content", "cache_salt", "previous_response_id"}
+)
 _MAX_SYSTEM_PAD = 4096
 _MAX_MESSAGE_PAD = 2048
 

@@ -19,10 +19,14 @@ Orden real por proveedor:
 - **OpenAI Chat / Responses / Ollama:** `SYS: -> TOOL: -> MSG:`.
 
 Opciones de ejecución monitoreadas en `runtime_options` (`RUNNER_OPTIONS_DRIFT`):
-- **Ollama / `llama.cpp`:** `options.num_ctx`, `options.num_gpu`, `keep_alive`, `cache_prompt`, `id_slot`.
-- **Anthropic:** `tool_choice`, `thinking`, `effort`, `output_config.effort`.
-- **OpenAI (2026):** `tool_choice`, `response_format_hash` (SHA-256 canónico), `prompt_cache_key`, `prompt_cache_retention` (`in_memory`/`24h`), `prompt_cache_options`.
+- **Ollama / `llama.cpp` / vLLM:** `options.num_ctx`, `options.num_gpu`, `keep_alive`, `cache_prompt`, `id_slot`, `cache_salt` (hasheado en modo `--redact`).
+- **Anthropic:** `tool_choice`, `thinking`, `effort`, `output_config.effort`, `speed` (`"fast"` / `"standard"`).
+- **OpenAI (2026):** `tool_choice`, `response_format_hash` (SHA-256 canónico), `prompt_cache_key`, `prompt_cache_retention` (`in_memory`/`24h`), `prompt_cache_options`, `previous_response_id` (Responses API, hasheado en modo `--redact`).
 - **Google Gemini:** `cached_content`, `tool_config`.
+
+Causas forenses v1.0 con prefijo exacto (mutuamente excluyentes con `server_eviction_suspected`):
+- `model_switch` (`json_path="$.model"`): cambio de modelo con prefijo idéntico o compatible y caída de caché.
+- `parallel_cold_race`: petición concurrente enviada antes de que el turno padre emitiera su primer token (`0 <= delta < parent.ttft_ms / 1000.0`).
 
 Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools` (en el mismo orden) y los mensajes previos, y únicamente agrega mensajes al final, `turn_n1.raw_prefix_bytes.startswith(turn_n.raw_prefix_bytes)` es `True` byte-a-byte.
 
@@ -92,7 +96,9 @@ Invariante de prefijo: si el turno N+1 mantiene intactos `system_blocks`, `tools
   - Acumulación dividida entre `message_start` (`message.usage`) y `message_delta` (`usage`).
 - **Campos de caché / uso de tokens (`token_count_mode = backend_reported`):**
   - `cache_read_input_tokens` -> `cached_tokens` (permanece `null` si el backend no lo reporta)
-  - `cache_creation_input_tokens` -> `cache_creation_tokens`
+  - `cache_creation_input_tokens` -> `cache_creation_tokens` (fallback: suma de `ephemeral_5m_input_tokens` + `ephemeral_1h_input_tokens`)
+  - `usage.cache_creation.ephemeral_5m_input_tokens` -> `cache_creation_5m_tokens` (`1.25x` write multiplier)
+  - `usage.cache_creation.ephemeral_1h_input_tokens` -> `cache_creation_1h_tokens` (`2.0x` write multiplier)
   - `output_tokens` -> `completion_tokens`
   - Fórmula total de prompt: `prompt_tokens = (input_tokens or 0) + (cache_read_input_tokens or 0) + (cache_creation_input_tokens or 0)` cuando al menos uno de esos tres campos está presente.
 

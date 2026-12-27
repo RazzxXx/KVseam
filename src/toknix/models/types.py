@@ -42,6 +42,8 @@ class RootCauseCode(StrEnum):
     RUNNER_OPTIONS_DRIFT = "runner_options_drift"
     CACHE_TTL_EXPIRED = "cache_ttl_expired"
     BREAKPOINT_MISCONFIGURED = "breakpoint_misconfigured"
+    MODEL_SWITCH = "model_switch"
+    PARALLEL_COLD_RACE = "parallel_cold_race"
     SERVER_EVICTION_SUSPECTED = "server_eviction_suspected"
     NONE = "none"
 
@@ -276,6 +278,8 @@ class CacheTelemetry:
     raw_usage_json: str | None = None
     load_duration_ms: float | None = None
     prompt_eval_duration_ms: float | None = None
+    cache_creation_5m_tokens: int | None = None
+    cache_creation_1h_tokens: int | None = None
 
     @property
     def cache_hit_ratio(self) -> float | None:
@@ -293,6 +297,8 @@ class CacheTelemetry:
             "raw_usage_json": self.raw_usage_json,
             "load_duration_ms": self.load_duration_ms,
             "prompt_eval_duration_ms": self.prompt_eval_duration_ms,
+            "cache_creation_5m_tokens": self.cache_creation_5m_tokens,
+            "cache_creation_1h_tokens": self.cache_creation_1h_tokens,
         }
 
     @classmethod
@@ -308,6 +314,8 @@ class CacheTelemetry:
             raw_usage_json=None if raw_usage is None else str(raw_usage),
             load_duration_ms=_opt_float(data.get("load_duration_ms")),
             prompt_eval_duration_ms=_opt_float(data.get("prompt_eval_duration_ms")),
+            cache_creation_5m_tokens=_opt_int(data.get("cache_creation_5m_tokens")),
+            cache_creation_1h_tokens=_opt_int(data.get("cache_creation_1h_tokens")),
         )
 
 
@@ -451,6 +459,7 @@ class DivergenceReport:
     diff_snippet_before: str | None = None
     diff_snippet_after: str | None = None
     evicted_tokens: int = 0
+    json_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -467,6 +476,7 @@ class DivergenceReport:
             "diff_snippet_before": self.diff_snippet_before,
             "diff_snippet_after": self.diff_snippet_after,
             "evicted_tokens": self.evicted_tokens,
+            "json_path": self.json_path,
         }
 
 
