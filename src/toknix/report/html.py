@@ -313,6 +313,11 @@ _HTML_TEMPLATE = """<!doctype html>
         </thead>
         <tbody></tbody>
       </table>
+      <div class="meta" style="margin-top:8px">
+        Note: Individual fixes are non-additive &mdash; an earlier prefix break
+        (e.g. in system or tool ordering) masks downstream fixes (e.g. schema key
+        canonicalization) until applied together.
+      </div>
     </section>
   </div>
 </div>
@@ -354,7 +359,7 @@ _HTML_TEMPLATE = """<!doctype html>
     ? analysis.root_cause_counts[0].count + " turn(s)"
     : "clean session";
   var backendText = analysis.backend_cached_tokens !== null
-    ? analysis.backend_cached_tokens + " cached"
+    ? analysis.backend_cached_tokens + " backend cached"
     : "not reported";
 
   var reuseLabel = analysis.is_estimated ? "estimated boundaries" : "exact tokenizer";
