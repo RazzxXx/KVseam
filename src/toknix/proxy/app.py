@@ -27,6 +27,8 @@ from toknix.models import (
     detect_provider,
     extract_response_telemetry,
     parse_request_payload,
+    redact_normalized_payload,
+    redact_raw_request_json,
 )
 from toknix.proxy.config import ProxyConfig
 from toknix.proxy.healer import heal_request_body
@@ -69,6 +71,17 @@ def _sanitize_endpoint_for_storage(path: str, query: str) -> str:
 
 def _redact_secret_query(text: str) -> str:
     return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", text)
+
+
+def _sanitize_errors_for_redaction(errors: list[str]) -> str:
+    sanitized: list[str] = []
+    for entry in errors:
+        parts = entry.split(":", 2)
+        if len(parts) >= 2:
+            sanitized.append(f"{parts[0]}:{parts[1]}")
+        else:
+            sanitized.append("internal_error")
+    return "; ".join(sanitized)
 
 
 def _build_target_url(upstream_url: str, path: str, query: str) -> str:
@@ -236,6 +249,26 @@ def create_proxy_app(
         if store_init_err is not None:
             proxy_errors.append(store_init_err)
 
+        is_redacted = config.redact
+        if is_redacted:
+            try:
+                stored_raw_json = redact_raw_request_json(provider, model)
+                stored_normalized = (
+                    redact_normalized_payload(normalized) if normalized is not None else None
+                )
+                stored_error = (
+                    _sanitize_errors_for_redaction(proxy_errors) if proxy_errors else None
+                )
+            except Exception as exc:
+                # Fail-closed on plaintext leakage: never persist raw text when --redact is on.
+                stored_raw_json = redact_raw_request_json(provider, model)
+                stored_normalized = None
+                stored_error = f"redact_failed:{type(exc).__name__}"
+        else:
+            stored_raw_json = raw_body.decode("utf-8", errors="replace")
+            stored_normalized = normalized
+            stored_error = _redact_secret_query("; ".join(proxy_errors)) if proxy_errors else None
+
         turn = CapturedTurn(
             turn_id=uuid.uuid4().hex,
             session_id=config.session_id,
@@ -248,12 +281,13 @@ def create_proxy_app(
             total_latency_ms=total_latency_ms,
             status_code=status_code,
             streamed=streamed,
-            request_raw_json=raw_body.decode("utf-8", errors="replace"),
-            normalized_payload=normalized,
+            request_raw_json=stored_raw_json,
+            normalized_payload=stored_normalized,
             telemetry=final_telemetry,
-            proxy_error=(_redact_secret_query("; ".join(proxy_errors)) if proxy_errors else None),
+            proxy_error=stored_error,
             healed=healed,
             heal_actions=heal_actions,
+            redacted=is_redacted,
         )
 
         stored_turn = turn

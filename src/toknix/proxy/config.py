@@ -21,6 +21,7 @@ class ProxyConfig:
     timeout_seconds: float = 300.0
     on_turn_captured: Callable[[CapturedTurn], None] | None = None
     heal: bool = False
+    redact: bool = False
 
 
 __all__ = ["ProxyConfig"]
