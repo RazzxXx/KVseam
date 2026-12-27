@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Toknix KV-Block X-Ray Report</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #2ea043;
+    --yellow: #d29922;
+    --red: #f85149;
+    --blue: #388bfd;
+    --cyan: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+  }
+  h1 { margin: 0; font-size: 20px; color: var(--cyan); }
+  h2 { margin: 0 0 12px 0; font-size: 14px; color: var(--text); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .banner {
+    background: rgba(210, 153, 34, 0.14);
+    border: 1px solid var(--yellow);
+    color: #f2cc60;
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 18px;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+  }
+  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .kpi-sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; font-size: 11px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .swatch { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
+  .sw-reused { background: var(--green); }
+  .sw-culprit { background: var(--yellow); }
+  .sw-invalidated { background: var(--red); }
+  .sw-new { background: var(--blue); }
+  .row {
+    display: grid;
+    grid-template-columns: 90px 1fr 190px;
+    gap: 12px;
+    align-items: center;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .row:hover, .row.active { background: #1f2630; border-color: var(--cyan); }
+  .blocks { display: flex; flex-wrap: wrap; gap: 2px; }
+  .blk { width: 10px; height: 14px; border-radius: 2px; }
+  .blk.reused { background: var(--green); }
+  .blk.culprit { background: var(--yellow); }
+  .blk.invalidated { background: var(--red); }
+  .blk.new { background: var(--blue); }
+  .badge {
+    font-size: 11px;
+    color: var(--muted);
+    text-align: right;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .detail {
+    margin-top: 14px;
+    padding: 14px;
+    background: #0f141b;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .diff-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: #090c10;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    font-size: 12px;
+  }
+  .diff-del { color: #ff7b72; }
+  .diff-add { color: #7ee787; }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 120px 1fr 70px;
+    gap: 10px;
+    align-items: center;
+    margin: 8px 0;
+  }
+  .bar-track {
+    height: 14px;
+    background: #090c10;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .num { text-align: right; }
+  .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Toknix KV-Block X-Ray</h1>
+    <div id="hdr-meta" class="meta"></div>
+  </header>
+  <div id="est-banner" class="banner" style="display:none"></div>
+  <section id="kpis" class="kpis"></section>
+  <div class="grid-2">
+    <section class="card">
+      <h2>KV-Block Heatmap (click a turn to inspect diff &amp; recommendation)</h2>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch sw-reused"></span>Reused block</span>
+        <span class="legend-item">
+          <span class="swatch sw-culprit"></span>First divergent block
+        </span>
+        <span class="legend-item">
+          <span class="swatch sw-invalidated"></span>Invalidated cascade
+        </span>
+        <span class="legend-item">
+          <span class="swatch sw-new"></span>Cold baseline / new suffix
+        </span>
+      </div>
+      <div id="heatmap"></div>
+      <div id="detail" class="detail"></div>
+    </section>
+    <section class="card">
+      <h2>What-If Simulator (Offline Before vs. After)</h2>
+      <div id="sim-bars"></div>
+      <div id="sim-summary" class="meta" style="margin-top:8px"></div>
+      <table id="sim-table">
+        <thead>
+          <tr>
+            <th>Fix</th>
+            <th class="num">Reuse After</th>
+            <th class="num">Tokens Rescued</th>
+            <th class="num">Blocks Rescued</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </div>
+</div>
+<script id="toknix-data" type="application/json">{"analysis":{"session_id":"toknix-demo","block_size":16,"turn_count":6,"analyzed_pairs":5,"prefix_reuse_rate":0.3285928143712575,"reused_prefix_tokens":439,"comparable_prior_tokens":1336,"wasted_recompute_tokens":785,"invalidated_blocks":58,"backend_cached_tokens":1044,"backend_prompt_tokens":2324,"backend_cache_hit_rate":0.44922547332185886,"ttft_p50_ms":311.0,"ttft_p95_ms":1141.25,"avg_ttft_hit_ms":176.0,"avg_ttft_miss_ms":703.0,"is_estimated":true,"root_cause_counts":[{"code":"tool_schema_mutation","count":3},{"code":"tool_order_drift","count":2},{"code":"interleaved_request_eviction","count":2},{"code":"volatile_system_field","count":1}],"turn_reports":[{"turn_id":"demo-2","previous_turn_id":"demo-1","seq_num":2,"compared_to_seq_num":1,"alignment":{"block_size":16,"first_divergent_byte":null,"first_divergent_token":null,"first_divergent_block":null,"matched_prefix_tokens":263,"matched_full_blocks":16,"total_prefix_tokens":305,"wasted_recompute_tokens":0,"token_count_mode":"estimated_char_heuristic","total_blocks":20,"reusable_blocks":16,"invalidated_blocks":0,"culprit_section":null,"is_estimated":true},"root_causes":["none"],"summary":"Clean prefix extension; no KV-cache invalidation detected.","recommendation":"No action required.","details":[],"culprit_field":null,"diff_snippet_before":null,"diff_snippet_after":null},{"turn_id":"demo-3","previous_turn_id":"demo-2","seq_num":3,"compared_to_seq_num":2,"alignment":{"block_size":16,"first_divergent_byte":59,"first_divergent_token":15,"first_divergent_block":0,"matched_prefix_tokens":15,"matched_full_blocks":0,"total_prefix_tokens":345,"wasted_recompute_tokens":305,"token_count_mode":"estimated_char_heuristic","total_blocks":22,"reusable_blocks":0,"invalidated_blocks":22,"culprit_section":"system","is_estimated":true},"root_causes":["volatile_system_field"],"summary":"Volatile field (iso_timestamp) mutated in system_blocks[0].","recommendation":"Move dynamic timestamps, UUIDs, request IDs, and counters out of the static system prefix into the latest user message or tool metadata.","details":["system_blocks[0] volatile pattern(s): iso_timestamp"],"culprit_field":"system_blocks[0]","diff_snippet_before":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:00:01Z You are Toknix Demo Agent. Follow workspace safety rules s","diff_snippet_after":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:02:19Z You are Toknix Demo Agent. Follow workspace safety rules s"},{"turn_id":"demo-4","previous_turn_id":"demo-3","seq_num":4,"compared_to_seq_num":3,"alignment":{"block_size":16,"first_divergent_byte":578,"first_divergent_token":145,"first_divergent_block":9,"matched_prefix_tokens":145,"matched_full_blocks":9,"total_prefix_tokens":384,"wasted_recompute_tokens":201,"token_count_mode":"estimated_char_heuristic","total_blocks":24,"reusable_blocks":9,"invalidated_blocks":15,"culprit_section":"tools","is_estimated":true},"root_causes":["tool_schema_mutation","tool_order_drift"],"summary":"Tool JSON Schema keys were reordered (semantically identical).","recommendation":"Canonicalize tool schemas with sorted keys (sort_keys=True) before serialization to preserve KV-cache prefix bytes.","details":["tool 'alpha_search' JSON key-order mutation (semantically identical)","tool declaration order changed: ['alpha_search', 'beta_read'] -\u003e ['beta_read', 'alpha_search']"],"culprit_field":"tools.alpha_search","diff_snippet_before":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"alpha_search\",\"description\":\"Search workspace source symbols cle","diff_snippet_after":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"beta_read\",\"description\":\"Read exact file slices without side ef"},{"turn_id":"demo-5","previous_turn_id":"demo-4","seq_num":5,"compared_to_seq_num":4,"alignment":{"block_size":16,"first_divergent_byte":34,"first_divergent_token":9,"first_divergent_block":0,"matched_prefix_tokens":9,"matched_full_blocks":0,"total_prefix_tokens":39,"wasted_recompute_tokens":39,"token_count_mode":"estimated_char_heuristic","total_blocks":3,"reusable_blocks":0,"invalidated_blocks":3,"culprit_section":"system","is_estimated":true},"root_causes":["interleaved_request_eviction","tool_schema_mutation"],"summary":"Interleaved request with different system prompt between #4 and #6.","recommendation":"Isolate auxiliary background requests onto a dedicated cache lane/model instance to avoid evicting the primary prefix.","details":["system_blocks[0] content changed","tools removed: beta_read, alpha_search"],"culprit_field":"system_blocks","diff_snippet_before":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:02:19Z You are Toknix Demo Agent. Follow","diff_snippet_after":"SYS:{\"cache_control\":null,\"text\":\"Generate a concise 3-word chat title.\"}\\nMSG:{\"content\":\"Inspect "},{"turn_id":"demo-6","previous_turn_id":"demo-4","seq_num":6,"compared_to_seq_num":4,"alignment":{"block_size":16,"first_divergent_byte":578,"first_divergent_token":145,"first_divergent_block":9,"matched_prefix_tokens":145,"matched_full_blocks":9,"total_prefix_tokens":425,"wasted_recompute_tokens":240,"token_count_mode":"estimated_char_heuristic","total_blocks":27,"reusable_blocks":9,"invalidated_blocks":18,"culprit_section":"tools","is_estimated":true},"root_causes":["interleaved_request_eviction","tool_schema_mutation","tool_order_drift"],"summary":"Returned to turn #4 system prompt after interleaved turn(s) #5.","recommendation":"Route auxiliary background prompts (e.g., title generators or summarizers) to a separate model slot/cache lane so they do not evict the main conversation KV-cache.","details":["ancestor_turn=#4","interleaved_turns=#5","tool 'alpha_search' JSON key-order mutation (semantically identical)","tool declaration order changed: ['beta_read', 'alpha_search'] -\u003e ['alpha_search', 'beta_read']"],"culprit_field":"tools.alpha_search","diff_snippet_before":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"beta_read\",\"description\":\"Read exact file slices without side ef","diff_snippet_after":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"alpha_search\",\"description\":\"Search workspace source symbols cle"}],"healed_turns":1},"simulation":{"session_id":"toknix-demo","block_size":16,"baseline_prefix_reuse_rate":0.3285928143712575,"simulated_prefix_reuse_rate":0.6920180722891566,"baseline_wasted_tokens":785,"simulated_wasted_tokens":39,"baseline_invalidated_blocks":58,"simulated_invalidated_blocks":3,"tokens_rescued":746,"blocks_rescued":55,"is_estimated":true,"fix_impacts":[{"fix_id":"sort_tools","description":"Sort tools[] deterministically by name","simulated_prefix_reuse_rate":0.3405688622754491,"simulated_wasted_tokens":753,"tokens_rescued":32,"blocks_rescued":2},{"fix_id":"canonicalize_tool_schemas","description":"Canonicalize tool JSON Schema keys (sort_keys=True)","simulated_prefix_reuse_rate":0.3285928143712575,"simulated_wasted_tokens":785,"tokens_rescued":0,"blocks_rescued":0},{"fix_id":"stabilize_volatile_system","description":"Stabilize volatile timestamps, UUIDs, IDs, and counters in system_blocks","simulated_prefix_reuse_rate":0.5353915662650602,"simulated_wasted_tokens":508,"tokens_rescued":277,"blocks_rescued":20}]},"turns":[{"seq_num":1,"compared_to_seq_num":null,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":1180.0,"total_latency_ms":1228.0,"cached_tokens":0,"prompt_tokens":420,"token_count_mode":"backend_reported","total_blocks":17,"reusable_blocks":0,"invalidated_blocks":0,"wasted_tokens":0,"truncated_blocks":false,"blocks":["new","new","new","new","new","new","new","new","new","new","new","new","new","new","new","new","new"],"root_causes":["none"],"culprit_section":null,"culprit_field":null,"first_divergent_byte":null,"first_divergent_token":null,"first_divergent_block":null,"summary":"Initial turn (cold baseline).","recommendation":"Baseline turn populates initial KV-cache blocks.","diff_before":null,"diff_after":null,"healed":false,"heal_actions":[]},{"seq_num":2,"compared_to_seq_num":1,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":142.0,"total_latency_ms":190.0,"cached_tokens":420,"prompt_tokens":436,"token_count_mode":"backend_reported","total_blocks":20,"reusable_blocks":16,"invalidated_blocks":0,"wasted_tokens":0,"truncated_blocks":false,"blocks":["reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","reused","new","new","new","new"],"root_causes":["none"],"culprit_section":null,"culprit_field":null,"first_divergent_byte":null,"first_divergent_token":null,"first_divergent_block":null,"summary":"Clean prefix extension; no KV-cache invalidation detected.","recommendation":"No action required.","diff_before":null,"diff_after":null,"healed":false,"heal_actions":[]},{"seq_num":3,"compared_to_seq_num":2,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":1025.0,"total_latency_ms":1073.0,"cached_tokens":16,"prompt_tokens":452,"token_count_mode":"backend_reported","total_blocks":22,"reusable_blocks":0,"invalidated_blocks":22,"wasted_tokens":305,"truncated_blocks":false,"blocks":["culprit","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated"],"root_causes":["volatile_system_field"],"culprit_section":"system","culprit_field":"system_blocks[0]","first_divergent_byte":59,"first_divergent_token":15,"first_divergent_block":0,"summary":"Volatile field (iso_timestamp) mutated in system_blocks[0].","recommendation":"Move dynamic timestamps, UUIDs, request IDs, and counters out of the static system prefix into the latest user message or tool metadata.","diff_before":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:00:01Z You are Toknix Demo Agent. Follow workspace safety rules s","diff_after":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:02:19Z You are Toknix Demo Agent. Follow workspace safety rules s","healed":false,"heal_actions":[]},{"seq_num":4,"compared_to_seq_num":3,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":412.0,"total_latency_ms":460.0,"cached_tokens":224,"prompt_tokens":468,"token_count_mode":"backend_reported","total_blocks":24,"reusable_blocks":9,"invalidated_blocks":15,"wasted_tokens":201,"truncated_blocks":false,"blocks":["reused","reused","reused","reused","reused","reused","reused","reused","reused","culprit","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated"],"root_causes":["tool_schema_mutation","tool_order_drift"],"culprit_section":"tools","culprit_field":"tools.alpha_search","first_divergent_byte":578,"first_divergent_token":145,"first_divergent_block":9,"summary":"Tool JSON Schema keys were reordered (semantically identical).","recommendation":"Canonicalize tool schemas with sorted keys (sort_keys=True) before serialization to preserve KV-cache prefix bytes.","diff_before":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"alpha_search\",\"description\":\"Search workspace source symbols cle","diff_after":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"beta_read\",\"description\":\"Read exact file slices without side ef","healed":false,"heal_actions":[]},{"seq_num":5,"compared_to_seq_num":4,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":195.0,"total_latency_ms":243.0,"cached_tokens":0,"prompt_tokens":64,"token_count_mode":"backend_reported","total_blocks":3,"reusable_blocks":0,"invalidated_blocks":3,"wasted_tokens":39,"truncated_blocks":false,"blocks":["culprit","invalidated","invalidated"],"root_causes":["interleaved_request_eviction","tool_schema_mutation"],"culprit_section":"system","culprit_field":"system_blocks","first_divergent_byte":34,"first_divergent_token":9,"first_divergent_block":0,"summary":"Interleaved request with different system prompt between #4 and #6.","recommendation":"Isolate auxiliary background requests onto a dedicated cache lane/model instance to avoid evicting the primary prefix.","diff_before":"SYS:{\"cache_control\":null,\"text\":\"timestamp=2026-12-27T00:02:19Z You are Toknix Demo Agent. Follow","diff_after":"SYS:{\"cache_control\":null,\"text\":\"Generate a concise 3-word chat title.\"}\\nMSG:{\"content\":\"Inspect ","healed":false,"heal_actions":[]},{"seq_num":6,"compared_to_seq_num":4,"model":"qwen2.5:3b","provider":"ollama_chat","ttft_ms":210.0,"total_latency_ms":258.0,"cached_tokens":384,"prompt_tokens":484,"token_count_mode":"backend_reported","total_blocks":27,"reusable_blocks":9,"invalidated_blocks":18,"wasted_tokens":240,"truncated_blocks":false,"blocks":["reused","reused","reused","reused","reused","reused","reused","reused","reused","culprit","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated","invalidated"],"root_causes":["interleaved_request_eviction","tool_schema_mutation","tool_order_drift"],"culprit_section":"tools","culprit_field":"tools.alpha_search","first_divergent_byte":578,"first_divergent_token":145,"first_divergent_block":9,"summary":"Returned to turn #4 system prompt after interleaved turn(s) #5.","recommendation":"Route auxiliary background prompts (e.g., title generators or summarizers) to a separate model slot/cache lane so they do not evict the main conversation KV-cache.","diff_before":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"beta_read\",\"description\":\"Read exact file slices without side ef","diff_after":"licy_39 policy_40 policy_41 policy_42 policy_43\"}\\nTOOL:{\"name\":\"alpha_search\",\"description\":\"Search workspace source symbols cle","healed":true,"heal_actions":["canonicalized_tool_schemas:1","sorted_tools"]}]}</script>
+<script>
+(function() {
+  var data = JSON.parse(document.getElementById("toknix-data").textContent);
+  var analysis = data.analysis;
+  var sim = data.simulation;
+  var turns = data.turns;
+
+  function fmtPct(v) { return v === null || v === undefined ? "-" : (v * 100).toFixed(1) + "%"; }
+  function fmtMs(v) { return v === null || v === undefined ? "-" : v.toFixed(1) + "ms"; }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  document.getElementById("hdr-meta").textContent =
+    "session=" + analysis.session_id +
+    " | turns=" + analysis.turn_count +
+    " | block_size=" + analysis.block_size;
+
+  if (analysis.is_estimated) {
+    var banner = document.getElementById("est-banner");
+    banner.style.display = "block";
+    banner.textContent =
+      "Transparency notice: one or more models use ESTIMATED_CHAR_HEURISTIC token counts " +
+      "(~4 chars/token). KV block boundaries shown below are approximate estimates, " +
+      "not exact backend tokenizer boundaries.";
+  }
+
+  var topCause = analysis.root_cause_counts.length > 0
+    ? analysis.root_cause_counts[0].code
+    : "none";
+  var topCount = analysis.root_cause_counts.length > 0
+    ? analysis.root_cause_counts[0].count + " turn(s)"
+    : "clean session";
+  var backendText = analysis.backend_cached_tokens !== null
+    ? analysis.backend_cached_tokens + " cached"
+    : "not reported";
+
+  var reuseLabel = analysis.is_estimated ? "estimated boundaries" : "exact tokenizer";
+  var wasteSub = backendText + " | " + analysis.invalidated_blocks + " blk invalidated";
+  var ttftVal = fmtMs(analysis.ttft_p50_ms) + " / " + fmtMs(analysis.ttft_p95_ms);
+  var kpiItems = [
+    ["Prefix Reuse Rate", fmtPct(analysis.prefix_reuse_rate), reuseLabel],
+    ["Wasted Prefill", analysis.wasted_recompute_tokens + " tok", wasteSub],
+    ["TTFT p50 / p95", ttftVal, "measured at proxy"],
+    ["Top Root Cause", topCause, topCount]
+  ];
+  var kpis = document.getElementById("kpis");
+  kpiItems.forEach(function(item) {
+    var card = el("div", "card");
+    card.appendChild(el("div", "kpi-label", item[0]));
+    card.appendChild(el("div", "kpi-val", item[1]));
+    card.appendChild(el("div", "kpi-sub", item[2]));
+    kpis.appendChild(card);
+  });
+
+  var detailEl = document.getElementById("detail");
+  function showDetail(row) {
+    detailEl.textContent = "";
+    var cmp = row.compared_to_seq_num !== null ? " vs #" + row.compared_to_seq_num : " (baseline)";
+    var title = "Turn #" + row.seq_num + cmp;
+    detailEl.appendChild(el("h2", null, title + " — " + row.root_causes.join(", ")));
+    detailEl.appendChild(el("div", "meta",
+      "model=" + row.model + " | provider=" + row.provider +
+      " | section=" + (row.culprit_section || "-") + " | field=" + (row.culprit_field || "-") +
+      " | byte=" + (row.first_divergent_byte !== null ? row.first_divergent_byte : "-") +
+      " | tok=" + (row.first_divergent_token !== null ? row.first_divergent_token : "-") +
+      " | blk=" + (row.first_divergent_block !== null ? row.first_divergent_block : "-") +
+      " | wasted=" + row.wasted_tokens + " tok"
+    ));
+    detailEl.appendChild(el("p", null, "Summary: " + row.summary));
+    detailEl.appendChild(el("p", null, "Recommendation: " + row.recommendation));
+    if (row.healed || (row.heal_actions && row.heal_actions.length > 0)) {
+      var hText = row.heal_actions.length > 0 ? row.heal_actions.join(", ") : "applied";
+      detailEl.appendChild(el("p", "meta", "Healer: " + hText));
+    }
+    if (row.diff_before !== null || row.diff_after !== null) {
+      var box = el("div", "diff-box");
+      box.appendChild(el("div", "diff-del", "- " + (row.diff_before || "")));
+      box.appendChild(el("div", "diff-add", "+ " + (row.diff_after || "")));
+      detailEl.appendChild(box);
+    }
+  }
+
+  var heatmap = document.getElementById("heatmap");
+  var rowNodes = [];
+  turns.forEach(function(row, idx) {
+    var rowEl = el("div", "row");
+    rowEl.appendChild(el("div", null, "#" + row.seq_num + " (" + fmtMs(row.ttft_ms) + ")"));
+    var blkWrap = el("div", "blocks");
+    row.blocks.forEach(function(state) {
+      blkWrap.appendChild(el("span", "blk " + state));
+    });
+    if (row.truncated_blocks) {
+      blkWrap.appendChild(el("span", "meta", " …(" + row.total_blocks + " blks)"));
+    }
+    rowEl.appendChild(blkWrap);
+    var badgeText = row.healed ? row.root_causes[0] + " [healed]" : row.root_causes[0];
+    rowEl.appendChild(el("div", "badge", badgeText));
+    rowEl.addEventListener("click", function() {
+      rowNodes.forEach(function(n) { n.classList.remove("active"); });
+      rowEl.classList.add("active");
+      showDetail(row);
+    });
+    heatmap.appendChild(rowEl);
+    rowNodes.push(rowEl);
+    if (idx === turns.length - 1) {
+      rowEl.classList.add("active");
+      showDetail(row);
+    }
+  });
+  if (turns.length === 0) {
+    detailEl.textContent = "No turns recorded in this session.";
+  }
+
+  var bars = document.getElementById("sim-bars");
+  function addBar(label, val, color) {
+    var pct = val === null || val === undefined ? 0 : Math.max(0, Math.min(100, val * 100));
+    var r = el("div", "bar-row");
+    r.appendChild(el("div", null, label));
+    var track = el("div", "bar-track");
+    var fill = el("div", "bar-fill");
+    fill.style.width = pct.toFixed(1) + "%";
+    fill.style.background = color;
+    track.appendChild(fill);
+    r.appendChild(track);
+    r.appendChild(el("div", "num", fmtPct(val)));
+    bars.appendChild(r);
+  }
+  addBar("Actual", sim.baseline_prefix_reuse_rate, "var(--red)");
+  addBar("Simulated", sim.simulated_prefix_reuse_rate, "var(--green)");
+  document.getElementById("sim-summary").textContent =
+    "Offline simulation rescues " + sim.tokens_rescued + " tokens / " + sim.blocks_rescued +
+    " blocks (wasted " + sim.baseline_wasted_tokens + " -> " +
+    sim.simulated_wasted_tokens + " tok).";
+
+  var tbody = document.querySelector("#sim-table tbody");
+  sim.fix_impacts.forEach(function(fix) {
+    var tr = el("tr");
+    tr.appendChild(el("td", null, fix.fix_id));
+    tr.appendChild(el("td", "num", fmtPct(fix.simulated_prefix_reuse_rate)));
+    tr.appendChild(el("td", "num", fix.tokens_rescued));
+    tr.appendChild(el("td", "num", fix.blocks_rescued));
+    tbody.appendChild(tr);
+  });
+})();
+</script>
+</body>
+</html>
