@@ -133,6 +133,7 @@ def _build_turn_rows(
                 "diff_after": diff_after,
                 "healed": turn.healed,
                 "heal_actions": list(turn.heal_actions),
+                "redacted": turn.redacted,
             }
         )
     return rows
@@ -282,6 +283,7 @@ _HTML_TEMPLATE = """<!doctype html>
     <div id="hdr-meta" class="meta"></div>
   </header>
   <div id="est-banner" class="banner" style="display:none"></div>
+  <div id="redact-banner" class="banner" style="display:none"></div>
   <section id="kpis" class="kpis"></section>
   <div class="grid-2">
     <section class="card">
@@ -356,6 +358,15 @@ _HTML_TEMPLATE = """<!doctype html>
       "not exact backend tokenizer boundaries.";
   }
 
+  if (analysis.redacted_turns && analysis.redacted_turns > 0) {
+    var rBanner = document.getElementById("redact-banner");
+    rBanner.style.display = "block";
+    rBanner.textContent =
+      "Privacy mode (--redact): " + analysis.redacted_turns +
+      " turn(s) have plaintext stripped; SHA-256 hashes, tool names, and block metrics " +
+      "are preserved for offline forensics.";
+  }
+
   var topCause = analysis.root_cause_counts.length > 0
     ? analysis.root_cause_counts[0].code
     : "none";
@@ -428,7 +439,12 @@ _HTML_TEMPLATE = """<!doctype html>
       blkWrap.appendChild(el("span", "meta", " …(" + row.total_blocks + " blks)"));
     }
     rowEl.appendChild(blkWrap);
-    var badgeText = row.healed ? row.root_causes[0] + " [healed]" : row.root_causes[0];
+    var flags = [];
+    if (row.healed) flags.push("healed");
+    if (row.redacted) flags.push("redacted");
+    var badgeText = flags.length > 0
+      ? row.root_causes[0] + " [" + flags.join(",") + "]"
+      : row.root_causes[0];
     rowEl.appendChild(el("div", "badge", badgeText));
     rowEl.addEventListener("click", function() {
       rowNodes.forEach(function(n) { n.classList.remove("active"); });
