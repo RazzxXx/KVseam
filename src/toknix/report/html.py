@@ -54,6 +54,7 @@ def _build_turn_rows(
             recommendation = rep.recommendation
             culprit_section = al.culprit_section
             culprit_field = rep.culprit_field
+            json_path = rep.json_path
             diff_before = rep.diff_snippet_before
             diff_after = rep.diff_snippet_after
             wasted_tokens = al.wasted_recompute_tokens
@@ -77,6 +78,7 @@ def _build_turn_rows(
             recommendation = "Baseline turn populates initial KV-cache blocks."
             culprit_section = None
             culprit_field = None
+            json_path = None
             diff_before = None
             diff_after = None
             wasted_tokens = 0
@@ -124,6 +126,7 @@ def _build_turn_rows(
                 "root_causes": causes,
                 "culprit_section": culprit_section,
                 "culprit_field": culprit_field,
+                "json_path": json_path,
                 "first_divergent_byte": first_div_byte,
                 "first_divergent_token": first_div_token,
                 "first_divergent_block": first_div_block,
@@ -406,6 +409,7 @@ _HTML_TEMPLATE = """<!doctype html>
     detailEl.appendChild(el("div", "meta",
       "model=" + row.model + " | provider=" + row.provider +
       " | section=" + (row.culprit_section || "-") + " | field=" + (row.culprit_field || "-") +
+      " | json_path=" + (row.json_path || "-") +
       " | byte=" + (row.first_divergent_byte !== null ? row.first_divergent_byte : "-") +
       " | tok=" + (row.first_divergent_token !== null ? row.first_divergent_token : "-") +
       " | blk=" + (row.first_divergent_block !== null ? row.first_divergent_block : "-") +

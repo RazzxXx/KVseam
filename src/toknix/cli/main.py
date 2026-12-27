@@ -21,6 +21,7 @@ from rich.table import Table
 from toknix import __version__
 from toknix.analyzer import (
     analyze_session,
+    audit_claude_transcripts,
     diff_turns,
     load_session_turns,
     simulate_what_if,
@@ -306,6 +307,7 @@ def diff_cmd(
         f"[bold]Session:[/bold]       {resolved_session} (#{seq_a} -> #{seq_b})\n"
         f"[bold]Root Causes:[/bold]   {causes}\n"
         f"[bold]Section/Field:[/bold] {al.culprit_section or '-'} / {report.culprit_field or '-'}\n"
+        f"[bold]JSONPath:[/bold]      {report.json_path or '-'}\n"
         f"[bold]Boundary:[/bold]      byte={al.first_divergent_byte} "
         f"token={al.first_divergent_token} block={al.first_divergent_block} "
         f"(size={al.block_size}, {est_tag})\n"
@@ -777,3 +779,103 @@ def watch_cmd(
                 )
     except KeyboardInterrupt:
         return
+
+
+@app.command("audit-claude")
+def audit_claude_cmd(
+    path: Annotated[
+        Path | None,
+        typer.Argument(
+            help=(
+                "Claude Code transcript file or directory "
+                "(defaults to ~/.claude/projects and ~/.config/claude/projects)."
+            ),
+        ),
+    ] = None,
+    input_price: Annotated[
+        float | None,
+        typer.Option("--input-price", help="Override input price in USD per 1M tokens."),
+    ] = None,
+    top: Annotated[
+        int,
+        typer.Option("--top", help="Number of highest-token sessions to display."),
+    ] = 10,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Audit local Claude Code JSONL transcripts offline (deduplicated, 5 token types)."""
+    try:
+        report = audit_claude_transcripts(path, input_price_per_mtok=input_price)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+        return
+
+    console = Console()
+    summary = (
+        f"[bold]Files Scanned:[/bold]    {report.files_scanned}\n"
+        f"[bold]Events -> Turns:[/bold]  {report.raw_events_seen} raw -> "
+        f"{report.deduplicated_turns} deduplicated\n"
+        f"[bold]Pricing As Of:[/bold]    {report.pricing_as_of} (est. input+cache USD only)\n"
+        f"[dim]{report.methodology}[/dim]"
+    )
+    console.print(Panel(summary, title="toknix audit-claude", border_style="cyan"))
+
+    lane_table = Table(title="Lane Breakdown (Main vs Subagents)")
+    lane_table.add_column("Lane", style="bold")
+    lane_table.add_column("Turns", justify="right")
+    lane_table.add_column("Hit Rate", justify="right")
+    lane_table.add_column("Input", justify="right")
+    lane_table.add_column("Output", justify="right")
+    lane_table.add_column("Cache Read", justify="right")
+    lane_table.add_column("Write 5m", justify="right")
+    lane_table.add_column("Write 1h", justify="right")
+    lane_table.add_column("Switches", justify="right")
+    lane_table.add_column(">5m Gaps/Drops", justify="right")
+    lane_table.add_column("Est. USD", justify="right")
+    for label, stats in (("main", report.main), ("subagents", report.subagents)):
+        cost_s = (
+            f"${stats.est_input_cache_cost_usd:.4f}"
+            if stats.est_input_cache_cost_usd is not None
+            else "-"
+        )
+        lane_table.add_row(
+            label,
+            str(stats.turn_count),
+            _fmt_pct(stats.cache_hit_rate),
+            str(stats.input_tokens),
+            str(stats.output_tokens),
+            str(stats.cache_read_tokens),
+            str(stats.cache_write_5m_tokens),
+            str(stats.cache_write_1h_tokens),
+            str(stats.model_switches),
+            f"{stats.gaps_over_5m}/{stats.ttl_gap_drops}",
+            cost_s,
+        )
+    console.print(lane_table)
+
+    if report.sessions and top > 0:
+        sess_table = Table(title=f"Top {min(top, len(report.sessions))} Sessions")
+        sess_table.add_column("Session", overflow="ellipsis", max_width=28)
+        sess_table.add_column("Lane")
+        sess_table.add_column("Turns", justify="right")
+        sess_table.add_column("Hit Rate", justify="right")
+        sess_table.add_column("Prompt Tok", justify="right")
+        sess_table.add_column("Est. USD", justify="right")
+        for sess in report.sessions[:top]:
+            cost_s = (
+                f"${sess.stats.est_input_cache_cost_usd:.4f}"
+                if sess.stats.est_input_cache_cost_usd is not None
+                else "-"
+            )
+            sess_table.add_row(
+                sess.session_id,
+                sess.lane,
+                str(sess.stats.turn_count),
+                _fmt_pct(sess.stats.cache_hit_rate),
+                str(sess.stats.total_prompt_tokens),
+                cost_s,
+            )
+        console.print(sess_table)

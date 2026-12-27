@@ -77,12 +77,14 @@ def render_gate_markdown(
     if culprits:
         lines.append("### Flagged Turns")
         lines.append("")
-        lines.append("| Turn | Root Causes | Wasted | Evicted | Summary |")
-        lines.append("| --- | --- | ---: | ---: | --- |")
+        lines.append("| Turn | Root Causes | JSONPath | Wasted | Evicted | Summary |")
+        lines.append("| --- | --- | --- | ---: | ---: | --- |")
         for rep in culprits:
             causes = ", ".join(c.value for c in rep.root_causes)
+            jpath = f"`{rep.json_path}`" if rep.json_path else "-"
+            wasted = rep.alignment.wasted_recompute_tokens
             lines.append(
-                f"| #{rep.seq_num} | `{causes}` | {rep.alignment.wasted_recompute_tokens} "
+                f"| #{rep.seq_num} | `{causes}` | {jpath} | {wasted} "
                 f"| {rep.evicted_tokens} | {rep.summary} |"
             )
         lines.append("")
