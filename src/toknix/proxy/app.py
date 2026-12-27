@@ -319,9 +319,14 @@ def create_proxy_app(
         healed = False
         heal_actions: tuple[str, ...] = ()
 
-        if is_post and config.heal:
+        if is_post and (config.heal or config.heal_volatile_system or config.pin_cache_key):
             try:
-                heal_res = heal_request_body(raw_body, endpoint=endpoint)
+                heal_res = heal_request_body(
+                    raw_body,
+                    endpoint=endpoint,
+                    heal_volatile_system=config.heal_volatile_system,
+                    pin_cache_key=config.pin_cache_key,
+                )
                 if heal_res.healed:
                     outbound_body = heal_res.body
                     healed = True

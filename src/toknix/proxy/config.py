@@ -22,6 +22,8 @@ class ProxyConfig:
     on_turn_captured: Callable[[CapturedTurn], None] | None = None
     heal: bool = False
     redact: bool = False
+    heal_volatile_system: bool = False
+    pin_cache_key: str | None = None
 
 
 __all__ = ["ProxyConfig"]
