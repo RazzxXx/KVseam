@@ -4,13 +4,39 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toknix"
-version = "0.4.0"
+version = "0.5.0"
 description = "Local-first, zero-Docker debugger for KV-cache / prefix caching and tool-schema drift."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 authors = [
     { name = "Jesus Razzeth Velazquez Moreno" },
+]
+keywords = [
+    "llm",
+    "kv-cache",
+    "prompt-caching",
+    "ollama",
+    "llama-cpp",
+    "vllm",
+    "anthropic",
+    "openai",
+    "gemini",
+    "mcp",
+    "proxy",
+    "devtools",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Monitoring",
 ]
 dependencies = [
     "httpx>=0.27",
@@ -34,6 +60,12 @@ dev = [
 
 [project.scripts]
 toknix = "toknix.cli.main:app"
+
+[project.urls]
+Homepage = "https://github.com/RazzxXx/toknix"
+Repository = "https://github.com/RazzxXx/toknix"
+Demo = "https://razzxxx.github.io/toknix/"
+Issues = "https://github.com/RazzxXx/toknix/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/toknix"]
