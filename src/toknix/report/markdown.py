@@ -1,0 +1,77 @@
+"""Fork-safe Markdown summary formatter for ``toknix gate`` and CI step summaries."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from toknix.analyzer import SessionAnalysis, SimulationReport
+from toknix.models import RootCauseCode
+
+
+def _fmt_pct(value: float | None) -> str:
+    return f"{value * 100:.1f}%" if value is not None else "-"
+
+
+def render_gate_markdown(
+    analysis: SessionAnalysis,
+    simulation: SimulationReport,
+    *,
+    passed: bool,
+    failures: Sequence[str] = (),
+    min_prefix_reuse: float = 0.85,
+    max_tool_drift: int | None = None,
+) -> str:
+    """Render a clean Markdown gate report suitable for ``GITHUB_STEP_SUMMARY``."""
+    status = "PASS" if passed else "FAIL"
+    top_cause = analysis.root_cause_counts[0][0].value if analysis.root_cause_counts else "none"
+    top_count = analysis.root_cause_counts[0][1] if analysis.root_cause_counts else 0
+    mode_note = " (estimated)" if analysis.is_estimated else ""
+    backend_hit = _fmt_pct(analysis.backend_cache_hit_rate)
+    tool_limit = "unlimited" if max_tool_drift is None else str(max_tool_drift)
+
+    lines = [
+        f"## Toknix KV-Cache Gate: {status}",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Session | `{analysis.session_id}` ({analysis.turn_count} turns) |",
+        f"| Prefix Reuse Rate | {_fmt_pct(analysis.prefix_reuse_rate)}{mode_note} "
+        f"(min `{_fmt_pct(min_prefix_reuse)}`) |",
+        f"| Backend Cache Hit Rate | {backend_hit} |",
+        f"| Wasted Prefill | {analysis.wasted_recompute_tokens} tokens "
+        f"({analysis.invalidated_blocks} blocks @ {analysis.block_size} tok/blk) |",
+        f"| Top Root Cause | `{top_cause}` ({top_count}) |",
+        f"| Max Tool Drift | `{tool_limit}` |",
+        f"| Healed Turns | {analysis.healed_turns} |",
+        f"| What-If Rescued | {simulation.tokens_rescued} tokens / "
+        f"{simulation.blocks_rescued} blocks "
+        f"({_fmt_pct(simulation.baseline_prefix_reuse_rate)} -> "
+        f"{_fmt_pct(simulation.simulated_prefix_reuse_rate)}) |",
+        "",
+    ]
+
+    if failures:
+        lines.append("### Threshold Violations")
+        lines.append("")
+        for msg in failures:
+            lines.append(f"- {msg}")
+        lines.append("")
+
+    culprits = [rep for rep in analysis.turn_reports if rep.root_causes != (RootCauseCode.NONE,)]
+    if culprits:
+        lines.append("### Flagged Turns")
+        lines.append("")
+        lines.append("| Turn | Root Causes | Wasted Tokens | Summary |")
+        lines.append("| --- | --- | ---: | --- |")
+        for rep in culprits:
+            causes = ", ".join(c.value for c in rep.root_causes)
+            lines.append(
+                f"| #{rep.seq_num} | `{causes}` | {rep.alignment.wasted_recompute_tokens} "
+                f"| {rep.summary} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+__all__ = ["render_gate_markdown"]

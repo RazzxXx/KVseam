@@ -128,6 +128,8 @@ def _build_turn_rows(
                 "recommendation": recommendation,
                 "diff_before": diff_before,
                 "diff_after": diff_after,
+                "healed": turn.healed,
+                "heal_actions": list(turn.heal_actions),
             }
         )
     return rows
@@ -389,6 +391,10 @@ _HTML_TEMPLATE = """<!doctype html>
     ));
     detailEl.appendChild(el("p", null, "Summary: " + row.summary));
     detailEl.appendChild(el("p", null, "Recommendation: " + row.recommendation));
+    if (row.healed || (row.heal_actions && row.heal_actions.length > 0)) {
+      var hText = row.heal_actions.length > 0 ? row.heal_actions.join(", ") : "applied";
+      detailEl.appendChild(el("p", "meta", "Healer: " + hText));
+    }
     if (row.diff_before !== null || row.diff_after !== null) {
       var box = el("div", "diff-box");
       box.appendChild(el("div", "diff-del", "- " + (row.diff_before || "")));
@@ -410,7 +416,8 @@ _HTML_TEMPLATE = """<!doctype html>
       blkWrap.appendChild(el("span", "meta", " …(" + row.total_blocks + " blks)"));
     }
     rowEl.appendChild(blkWrap);
-    rowEl.appendChild(el("div", "badge", row.root_causes[0]));
+    var badgeText = row.healed ? row.root_causes[0] + " [healed]" : row.root_causes[0];
+    rowEl.appendChild(el("div", "badge", badgeText));
     rowEl.addEventListener("click", function() {
       rowNodes.forEach(function(n) { n.classList.remove("active"); });
       rowEl.classList.add("active");
