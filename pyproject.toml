@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toknix"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local-first, zero-Docker debugger for KV-cache / prefix caching and tool-schema drift."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -27,7 +27,7 @@ keywords = [
     "devtools",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
