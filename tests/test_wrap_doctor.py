@@ -166,6 +166,18 @@ def test_doctor_probe_openai_anthropic_ollama_and_cli_json() -> None:
         assert ol.cache_telemetry_present is True
         assert ol.cache_hit_observed is True
 
+        gm = await arun_doctor_probe(
+            "http://generativelanguage.mock.googleapis.com",
+            provider="auto",
+            model="gemini-2.5-flash",
+            prefix_tokens=64,
+            transport=transport,
+        )
+        assert gm.reachable is True
+        assert gm.provider.value == "gemini_generate"
+        assert gm.cache_telemetry_present is True
+        assert gm.cache_hit_observed is True
+
     asyncio.run(_run_all())
 
     # High load_duration_ms triggers keep_alive warning

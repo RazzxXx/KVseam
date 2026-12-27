@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
 from starlette.applications import Starlette
@@ -49,20 +50,38 @@ class KVCacheResult:
 class MockKVCacheEngine:
     """Prefix-chained fixed-block KV-cache simulator with real LRU eviction."""
 
-    def __init__(self, block_size: int = 16, max_blocks: int = 64) -> None:
+    def __init__(
+        self,
+        block_size: int = 16,
+        max_blocks: int = 64,
+        *,
+        clock: Callable[[], float] | None = None,
+        ttl_seconds: float | None = None,
+    ) -> None:
         if block_size <= 0:
             raise ValueError("block_size must be positive")
         if max_blocks <= 0:
             raise ValueError("max_blocks must be positive")
         self.block_size = block_size
         self.max_blocks = max_blocks
-        self._cache: OrderedDict[str, None] = OrderedDict()
+        self._clock = clock or time.monotonic
+        self.ttl_seconds = ttl_seconds
+        self._cache: OrderedDict[str, float] = OrderedDict()
 
     @property
     def cached_block_count(self) -> int:
         return len(self._cache)
 
+    def _evict_expired(self, now: float) -> None:
+        if self.ttl_seconds is None:
+            return
+        expired = [k for k, last_ts in self._cache.items() if (now - last_ts) > self.ttl_seconds]
+        for key in expired:
+            del self._cache[key]
+
     def evaluate(self, tokens: list[str]) -> KVCacheResult:
+        now = self._clock()
+        self._evict_expired(now)
         num_full_blocks = len(tokens) // self.block_size
         hashes: list[str] = []
         prev_hash = "GENESIS"
@@ -75,13 +94,14 @@ class MockKVCacheEngine:
         matched_blocks = 0
         for digest in hashes:
             if digest in self._cache:
+                self._cache[digest] = now
                 self._cache.move_to_end(digest)
                 matched_blocks += 1
             else:
                 break
 
         for digest in hashes[matched_blocks:]:
-            self._cache[digest] = None
+            self._cache[digest] = now
             self._cache.move_to_end(digest)
             while len(self._cache) > self.max_blocks:
                 self._cache.popitem(last=False)
@@ -127,10 +147,17 @@ def create_mock_upstream(
     max_blocks: int = 64,
     first_chunk_delay_ms: float = 0.0,
     inter_chunk_delay_ms: float = 0.0,
+    clock: Callable[[], float] | None = None,
+    ttl_seconds: float | None = None,
 ) -> tuple[Starlette, MockUpstreamState]:
-    """Create a reusable mock ASGI server supporting OpenAI Chat and Anthropic Messages."""
+    """Create a reusable mock ASGI server for OpenAI, Anthropic, Ollama, and Gemini."""
     state = MockUpstreamState(
-        engine=MockKVCacheEngine(block_size=block_size, max_blocks=max_blocks)
+        engine=MockKVCacheEngine(
+            block_size=block_size,
+            max_blocks=max_blocks,
+            clock=clock,
+            ttl_seconds=ttl_seconds,
+        )
     )
 
     async def _sleep_ms(ms: float) -> None:
@@ -373,11 +400,73 @@ def create_mock_upstream(
 
         return StreamingResponse(_ollama_stream(), media_type="application/x-ndjson")
 
+    async def gemini_generate(request: Request) -> Response:
+        raw = await request.body()
+        headers_low = {k.lower(): v for k, v in request.headers.items()}
+        full_path = (
+            f"{request.url.path}?{request.url.query}" if request.url.query else request.url.path
+        )
+        state.requests.append(CapturedMockRequest(path=full_path, headers=headers_low, body=raw))
+        is_stream = request.url.path.lower().endswith(":streamgeneratecontent")
+        norm = parse_request_payload(raw, endpoint=request.url.path)
+        kv = state.engine.evaluate(_tokenize_payload(norm))
+        usage_meta = {
+            "promptTokenCount": kv.prompt_tokens,
+            "cachedContentTokenCount": kv.cached_tokens,
+            "candidatesTokenCount": 4,
+            "totalTokenCount": kv.prompt_tokens + 4,
+        }
+
+        if not is_stream:
+            await _sleep_ms(first_chunk_delay_ms)
+            return JSONResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Hello from Gemini mock"}],
+                            },
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": usage_meta,
+                }
+            )
+
+        async def _gemini_stream() -> AsyncIterator[bytes]:
+            await _sleep_ms(first_chunk_delay_ms)
+            for piece in ("Hello ", "Gemini"):
+                yield _sse_event(
+                    {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": [{"text": piece}]},
+                            }
+                        ]
+                    }
+                )
+                await _sleep_ms(inter_chunk_delay_ms)
+            yield _sse_event(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": "!"}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": usage_meta,
+                }
+            )
+
+        return StreamingResponse(_gemini_stream(), media_type="text/event-stream")
+
     app = Starlette(
         routes=[
             Route("/v1/chat/completions", openai_chat, methods=["POST"]),
             Route("/v1/messages", anthropic_messages, methods=["POST"]),
             Route("/api/chat", ollama_chat, methods=["POST"]),
+            Route("/v1beta/models/{model_action:path}", gemini_generate, methods=["POST"]),
         ]
     )
     return app, state

@@ -482,3 +482,79 @@ def test_cli_proxy_help_banner_and_turn_summary() -> None:
     assert "#1" in summary_out
     assert "48/64" in summary_out
     assert "75%" in summary_out
+
+
+def test_mock_kv_cache_ttl_expiry_clock() -> None:
+    now = [100.0]
+    engine = MockKVCacheEngine(
+        block_size=16, max_blocks=16, clock=lambda: now[0], ttl_seconds=300.0
+    )
+    toks = _words("ttl", 16).split()
+    assert engine.evaluate(toks).cached_tokens == 0
+    now[0] = 200.0
+    assert engine.evaluate(toks).cached_tokens == 16
+    now[0] = 505.0
+    assert engine.evaluate(toks).cached_tokens == 0
+
+
+async def test_proxy_gemini_json_sse_and_query_secret_redaction(tmp_path: Path) -> None:
+    db_file = tmp_path / "gemini_sec.sqlite"
+    jsonl_file = tmp_path / "gemini_sec.jsonl"
+    upstream_app, state = create_mock_upstream(block_size=16, max_blocks=64)
+    query_secret = "SECRET_GEMINI_KEY_98765"
+    header_secret = "SECRET_GOOG_HEADER_54321"
+
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="gem-sec"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    body = {
+        "systemInstruction": {"parts": [{"text": _words("gsys", 20)}]},
+        "contents": [{"role": "user", "parts": [{"text": "Explain KV cache"}]}],
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+    ) as client:
+        r_json = await client.post(
+            f"/v1beta/models/gemini-2.5-flash:generateContent?key={query_secret}",
+            headers={"x-goog-api-key": header_secret},
+            json=body,
+        )
+        r_sse = await client.post(
+            f"/v1beta/models/gemini-2.5-flash:streamGenerateContent?key={query_secret}&alt=sse",
+            headers={"x-goog-api-key": header_secret},
+            json=body,
+        )
+        assert r_json.status_code == 200
+        assert r_sse.status_code == 200
+        assert b"Hello " in r_sse.content
+
+    # Upstream received real secrets in flight
+    assert query_secret in state.requests[0].path
+    assert state.requests[0].headers["x-goog-api-key"] == header_secret
+    assert query_secret in state.requests[1].path
+    assert state.requests[1].headers["x-goog-api-key"] == header_secret
+
+    with SessionStore(db_file) as store:
+        turns = store.list_turns("gem-sec")
+        assert len(turns) == 2
+        assert turns[0].provider is ProviderFormat.GEMINI_GENERATE
+        assert turns[0].model == "gemini-2.5-flash"
+        assert turns[0].endpoint == "/v1beta/models/gemini-2.5-flash:generateContent?key=REDACTED"
+        assert turns[0].telemetry.cached_tokens == 0
+        assert turns[1].endpoint == (
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=REDACTED&alt=sse"
+        )
+        assert turns[1].streamed is True
+        assert turns[1].telemetry.cached_tokens is not None
+        assert turns[1].telemetry.cached_tokens >= 16
+        store.export_jsonl(jsonl_file, session_id="gem-sec")
+
+    # Neither SQLite (+WAL) nor JSONL may contain either secret
+    raw_db = _sqlite_all_bytes(db_file)
+    raw_jsonl = jsonl_file.read_bytes()
+    for blob in (raw_db, raw_jsonl):
+        assert query_secret.encode() not in blob
+        assert header_secret.encode() not in blob

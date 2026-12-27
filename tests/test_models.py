@@ -621,3 +621,139 @@ def test_anthropic_prefix_order_top_level_cache_control_and_runtime_options() ->
     oa_opts = dict(oa.runtime_options)
     assert oa_opts["tool_choice"] == '"required"'
     assert "response_format_hash" in oa_opts
+
+
+def test_gemini_parser_telemetry_sse_and_2026_contracts() -> None:
+    gemini_req = {
+        "systemInstruction": {"parts": [{"text": "Be concise and accurate."}]},
+        "cachedContent": "cachedContents/abc123",
+        "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "lookup_doc",
+                        "description": "Find docs",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"query": {"type": "STRING"}},
+                        },
+                    }
+                ]
+            }
+        ],
+        "contents": [
+            {"role": "user", "parts": [{"text": "Search cache"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup_doc", "args": {}}}]},
+        ],
+    }
+    parsed = parse_request_payload(
+        json.dumps(gemini_req).encode("utf-8"),
+        endpoint="/v1beta/models/gemini-2.5-flash:generateContent?key=secret",
+    )
+    assert parsed.provider is ProviderFormat.GEMINI_GENERATE
+    assert parsed.model == "gemini-2.5-flash"
+    assert [b.text for b in parsed.system_blocks] == ["Be concise and accurate."]
+    assert parsed.tools[0].name == "lookup_doc"
+    assert len(parsed.messages) == 2
+    g_opts = dict(parsed.runtime_options)
+    assert g_opts["cached_content"] == '"cachedContents/abc123"'
+    assert "tool_config" in g_opts
+
+    # Non-streaming telemetry (with thoughtsTokenCount)
+    g_body = json.dumps(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 512,
+                "cachedContentTokenCount": 384,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 12,
+            }
+        }
+    ).encode("utf-8")
+    g_tel = extract_response_telemetry(g_body, ProviderFormat.GEMINI_GENERATE)
+    assert g_tel is not None
+    assert g_tel.prompt_tokens == 512
+    assert g_tel.cached_tokens == 384
+    assert g_tel.completion_tokens == 32
+    assert g_tel.token_count_mode is TokenCountMode.BACKEND_REPORTED
+
+    # Missing cachedContentTokenCount stays None (honesty)
+    g_no_cache = json.dumps({"usageMetadata": {"promptTokenCount": 100}}).encode("utf-8")
+    g_tel_nc = extract_response_telemetry(g_no_cache, ProviderFormat.GEMINI_GENERATE)
+    assert g_tel_nc is not None
+    assert g_tel_nc.cached_tokens is None
+
+    # SSE stream accumulator
+    acc = SSETelemetryAccumulator(ProviderFormat.GEMINI_GENERATE)
+    assert acc.feed(b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n')
+    assert not acc.feed(
+        b'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":'
+        b'{"promptTokenCount":256,"cachedContentTokenCount":192,"candidatesTokenCount":5}}\n\n'
+    )
+    sse_tel = acc.finalize()
+    assert sse_tel is not None
+    assert sse_tel.prompt_tokens == 256
+    assert sse_tel.cached_tokens == 192
+    assert sse_tel.completion_tokens == 5
+
+    # OpenAI 2026 cache fields + llama.cpp cache_prompt / id_slot
+    oa26 = parse_request_payload(
+        json.dumps(
+            {
+                "model": "gpt-5",
+                "prompt_cache_key": "agent-slot-1",
+                "prompt_cache_retention": "24h",
+                "prompt_cache_options": {"ttl": "24h"},
+                "cache_prompt": False,
+                "id_slot": 0,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode("utf-8"),
+        endpoint="/v1/chat/completions",
+    )
+    oa26_opts = dict(oa26.runtime_options)
+    assert oa26_opts["prompt_cache_key"] == '"agent-slot-1"'
+    assert oa26_opts["prompt_cache_retention"] == '"24h"'
+    assert "prompt_cache_options" in oa26_opts
+    assert oa26_opts["cache_prompt"] == "false"
+    assert oa26_opts["id_slot"] == "0"
+
+    # Anthropic breakpoint metadata: ttl + trailing uncached tool_results
+    anth_bp = parse_request_payload(
+        json.dumps(
+            {
+                "model": "claude-3-5-sonnet-20241022",
+                "max_tokens": 64,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "Policy",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+                "tools": [
+                    {
+                        "name": "t1",
+                        "input_schema": {"type": "object"},
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "1", "content": "res1"},
+                            {"type": "tool_result", "tool_use_id": "2", "content": "res2"},
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        endpoint="/v1/messages",
+    )
+    assert [(b.location, b.ttl) for b in anth_bp.cache_breakpoints] == [
+        ("tools[0]", "5m"),
+        ("system[0]", "1h"),
+    ]
+    assert anth_bp.uncached_trailing_tool_results == 2

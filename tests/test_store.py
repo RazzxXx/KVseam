@@ -161,3 +161,61 @@ def test_store_concurrent_writes_assign_sequential_seq_nums(tmp_path: Path) -> N
         stored = store.list_turns("shared")
         assert len(stored) == 10
         assert [t.seq_num for t in stored] == list(range(1, 11))
+
+
+def test_store_migrates_v1_schema_to_latest_idempotently(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_v1.sqlite"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+            INSERT INTO schema_version(version, applied_at_utc)
+                VALUES (1, '2026-01-01T00:00:00+00:00');
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                created_at_utc TEXT NOT NULL,
+                upstream_url TEXT,
+                metadata_json TEXT
+            );
+            CREATE TABLE turns (
+                turn_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                seq_num INTEGER NOT NULL,
+                timestamp_utc TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                model TEXT NOT NULL,
+                ttft_ms REAL,
+                total_latency_ms REAL NOT NULL,
+                status_code INTEGER NOT NULL,
+                streamed INTEGER NOT NULL,
+                prefix_hash TEXT,
+                prompt_tokens INTEGER,
+                cached_tokens INTEGER,
+                cache_creation_tokens INTEGER,
+                completion_tokens INTEGER,
+                token_count_mode TEXT NOT NULL,
+                request_raw_json TEXT NOT NULL,
+                normalized_payload_json TEXT,
+                raw_usage_json TEXT,
+                proxy_error TEXT,
+                FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+                UNIQUE (session_id, seq_num)
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with SessionStore(db_file) as store:
+        assert store.get_schema_version() == SCHEMA_VERSION
+        turn = _make_turn("migrated-1", "legacy", 1)
+        store.record_turn(turn)
+        assert store.get_turn("migrated-1") == turn
+
+    # Re-opening must remain idempotent
+    with SessionStore(db_file) as store2:
+        assert store2.get_schema_version() == SCHEMA_VERSION
+        assert store2.get_turn("migrated-1") is not None
