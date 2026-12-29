@@ -21,6 +21,7 @@ from kvseam.analyzer import analyze_session, diff_turns, simulate_what_if
 from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
+    NormalizedPayload,
     ProviderFormat,
     RootCauseCode,
     TokenCountMode,
@@ -489,3 +490,159 @@ def test_cli_watch_once_and_non_tty_live_fallback(
     assert res_live_fallback.exit_code == 0
     assert ran_server is True
     assert "falling back to line logs" in res_live_fallback.output
+
+
+@pytest.mark.asyncio
+async def test_proxy_redact_sanitizes_upstream_all_query_params_and_runtime_options(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "redact_strict.sqlite"
+    jsonl_path = tmp_path / "redact_strict.jsonl"
+    upstream_app, _ = create_mock_upstream(block_size=16)
+    store = SessionStore(db_path)
+
+    secret_upstream = (
+        "https://UPSTREAM_USER_SECRET:UPSTREAM_PASS_SECRET@mock-upstream"
+        "?api_key=UPSTREAM_APIKEY_SECRET&tenant=UPSTREAM_TENANT_SECRET"
+    )
+    config = ProxyConfig(
+        upstream_url=secret_upstream,
+        db_path=db_path,
+        session_id="redact-strict",
+        redact=True,
+    )
+    proxy_app = create_proxy_app(
+        config,
+        store=store,
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    query_secrets = {
+        "password": "VAL_PASSWORD_1",
+        "passwd": "VAL_PASSWD_2",
+        "jwt": "VAL_JWT_3",
+        "bearer": "VAL_BEARER_4",
+        "authorization": "VAL_AUTHZ_5",
+        "sig": "VAL_SIG_6",
+        "signature": "VAL_SIGNATURE_7",
+        "x-api-key": "VAL_XAPIKEY_8",
+        "client_secret": "VAL_CSECRET_9",
+        "session": "VAL_SESSION_10",
+        "tenant": "VAL_CUSTOM_TENANT_11",
+        "email": "user_secret@example.com",
+    }
+    qs = "&".join(f"{k}={v}" for k, v in query_secrets.items())
+
+    payload = {
+        "model": "gpt-4o",
+        "prompt_cache_key": "RUNTIME_SECRET_CACHE_KEY",
+        "prompt_cache_retention": "24h",
+        "prompt_cache_options": {"namespace": "RUNTIME_SECRET_NAMESPACE"},
+        "tool_choice": {"type": "function", "function": {"name": "SECRET_FORCED_TOOL"}},
+        "cache_prompt": True,
+        "id_slot": 3,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app),
+        base_url="http://kvseam-proxy",
+    ) as client:
+        resp = await client.post(f"/v1/chat/completions?{qs}", json=payload)
+        assert resp.status_code == 200
+
+    sess = store.get_session("redact-strict")
+    assert sess is not None
+    assert sess.upstream_url == "https://mock-upstream?api_key=REDACTED&tenant=REDACTED"
+
+    turns = store.list_turns("redact-strict")
+    assert len(turns) == 1
+    turn = turns[0]
+    for param_name in query_secrets:
+        assert f"{param_name}=REDACTED" in turn.endpoint
+
+    assert turn.normalized_payload is not None
+    opts = dict(turn.normalized_payload.runtime_options)
+    assert opts["cache_prompt"] == "true"
+    assert opts["id_slot"] == "3"
+    assert opts["prompt_cache_retention"] == '"24h"'
+    assert opts["prompt_cache_key"].startswith("sha256:")
+    assert opts["prompt_cache_options"].startswith("sha256:")
+    assert opts["tool_choice"].startswith("sha256:")
+
+    store.export_jsonl(jsonl_path, session_id="redact-strict")
+    store.close()
+
+    forbidden_bytes = [
+        b"UPSTREAM_USER_SECRET",
+        b"UPSTREAM_PASS_SECRET",
+        b"UPSTREAM_APIKEY_SECRET",
+        b"UPSTREAM_TENANT_SECRET",
+        b"RUNTIME_SECRET_CACHE_KEY",
+        b"RUNTIME_SECRET_NAMESPACE",
+        b"SECRET_FORCED_TOOL",
+        *[v.encode("ascii") for v in query_secrets.values()],
+    ]
+    candidates = [db_path, jsonl_path]
+    wal_path = Path(f"{db_path}-wal")
+    if wal_path.exists():
+        candidates.append(wal_path)
+    for file_path in candidates:
+        raw = file_path.read_bytes()
+        for needle in forbidden_bytes:
+            assert needle not in raw, f"Leaked {needle!r} in {file_path}"
+
+
+def test_redact_runtime_options_allowlist_and_unsafe_values() -> None:
+    sample = NormalizedPayload(
+        provider=ProviderFormat.UNKNOWN,
+        model="m",
+        system_blocks=(),
+        tools=(),
+        messages=(),
+        raw_prefix_bytes=b"",
+        prefix_hash="0" * 64,
+        runtime_options=(
+            ("options.num_ctx", "8192"),
+            ("options.num_gpu", "1"),
+            ("cache_prompt", "true"),
+            ("id_slot", "2"),
+            ("speed", '"fast"'),
+            ("effort", '"high"'),
+            ("prompt_cache_retention", '"24h"'),
+            # Allowlisted keys stuffed with non-scalar or freeform values must be hashed.
+            ("speed", '{"secret":"FREEFORM_SPEED"}'),
+            ("effort", '"freeform secret with spaces"'),
+            ("options.num_ctx", '"not-an-int"'),
+            ("cache_prompt", "1"),
+            # Non-allowlisted keys must always be hashed.
+            ("thinking", '{"type":"enabled","budget":2048}'),
+            ("keep_alive", '"SECRET_KEEP_ALIVE"'),
+            ("tool_config", '{"allowed":"SECRET_TOOL_CFG"}'),
+        ),
+    )
+    redacted = redact_normalized_payload(sample)
+    opts = list(redacted.runtime_options)
+    by_key_vals: dict[str, list[str]] = {}
+    for k, v in opts:
+        by_key_vals.setdefault(k, []).append(v)
+
+    assert by_key_vals["options.num_gpu"] == ["1"]
+    assert by_key_vals["id_slot"] == ["2"]
+    assert by_key_vals["prompt_cache_retention"] == ['"24h"']
+    assert by_key_vals["options.num_ctx"][0] == "8192"
+    assert by_key_vals["options.num_ctx"][1].startswith("sha256:")
+    assert by_key_vals["cache_prompt"][0] == "true"
+    assert by_key_vals["cache_prompt"][1].startswith("sha256:")
+    assert by_key_vals["speed"][0] == '"fast"'
+    assert by_key_vals["speed"][1].startswith("sha256:")
+    assert by_key_vals["effort"][0] == '"high"'
+    assert by_key_vals["effort"][1].startswith("sha256:")
+    assert by_key_vals["thinking"][0].startswith("sha256:")
+    assert by_key_vals["keep_alive"][0].startswith("sha256:")
+    assert by_key_vals["tool_config"][0].startswith("sha256:")
+    for _, v in opts:
+        assert "FREEFORM_SPEED" not in v
+        assert "freeform secret" not in v
+        assert "SECRET_KEEP_ALIVE" not in v
+        assert "SECRET_TOOL_CFG" not in v

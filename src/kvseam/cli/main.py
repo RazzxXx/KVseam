@@ -33,6 +33,7 @@ from kvseam.proxy import (
     create_proxy_app,
     run_doctor_probe,
     run_wrapped_command,
+    sanitize_upstream_url,
     validate_upstream_url,
 )
 from kvseam.report import (
@@ -82,9 +83,10 @@ def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
         heal_parts.append("pin-cache-key")
     heal_line = f"[green]{', '.join(heal_parts)}[/green]" if heal_parts else "disabled"
     redact_line = "[yellow]enabled[/yellow]" if config.redact else "disabled"
+    safe_upstream = sanitize_upstream_url(config.upstream_url, redact_all_query=config.redact)
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
-        f"[bold]Upstream:[/bold]     {config.upstream_url}\n"
+        f"[bold]Upstream:[/bold]     {safe_upstream}\n"
         f"[bold]SQLite DB:[/bold]    {config.db_path}\n"
         f"[bold]Session ID:[/bold]   {config.session_id}\n"
         f"[bold]Auto-Heal:[/bold]    {heal_line}\n"
@@ -180,6 +182,7 @@ def proxy_cmd(
     session_id = session or f"sess-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     console = Console()
     use_live = live and sys.stdout.isatty()
+    safe_upstream = sanitize_upstream_url(upstream, redact_all_query=redact)
     captured_lock = threading.Lock()
     captured_turns: list[CapturedTurn] = []
     live_ctx: Live | None = None
@@ -193,7 +196,7 @@ def proxy_cmd(
                 render_live_dashboard(
                     snapshot,
                     session_id=session_id,
-                    target_label=f"{upstream} -> {db}",
+                    target_label=f"{safe_upstream} -> {db}",
                     heal=heal or heal_volatile_system or bool(pin_cache_key),
                     redact=redact,
                 ),
@@ -223,7 +226,7 @@ def proxy_cmd(
         initial = render_live_dashboard(
             (),
             session_id=session_id,
-            target_label=f"{upstream} -> {db}",
+            target_label=f"{safe_upstream} -> {db}",
             heal=heal,
             redact=redact,
         )

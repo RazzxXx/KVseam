@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from kvseam.models.parsers import build_raw_prefix_bytes
@@ -48,9 +49,20 @@ _VOLATILE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
 )
 
-_SENSITIVE_RUNTIME_OPTION_KEYS = frozenset(
-    {"prompt_cache_key", "cached_content", "cache_salt", "previous_response_id"}
+_SAFE_RUNTIME_OPTION_KEYS = frozenset(
+    {
+        "options.num_ctx",
+        "options.num_gpu",
+        "cache_prompt",
+        "id_slot",
+        "speed",
+        "effort",
+        "prompt_cache_retention",
+    }
 )
+_SAFE_INT_RUNTIME_OPTION_KEYS = frozenset({"options.num_ctx", "options.num_gpu", "id_slot"})
+_SAFE_ENUM_RUNTIME_OPTION_KEYS = frozenset({"speed", "effort", "prompt_cache_retention"})
+_SAFE_ENUM_VALUE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _MAX_SYSTEM_PAD = 4096
 _MAX_MESSAGE_PAD = 2048
 
@@ -152,15 +164,33 @@ def _redact_message(
     )
 
 
+def _is_safe_runtime_option(key: str, raw_value: str) -> bool:
+    if key not in _SAFE_RUNTIME_OPTION_KEYS:
+        return False
+    try:
+        parsed = json.loads(raw_value)
+    except json.JSONDecodeError:
+        return key in _SAFE_ENUM_RUNTIME_OPTION_KEYS and bool(
+            _SAFE_ENUM_VALUE_RE.fullmatch(raw_value)
+        )
+    if isinstance(parsed, bool):
+        return key == "cache_prompt"
+    if isinstance(parsed, int):
+        return key in _SAFE_INT_RUNTIME_OPTION_KEYS
+    if isinstance(parsed, str):
+        return key in _SAFE_ENUM_RUNTIME_OPTION_KEYS and bool(_SAFE_ENUM_VALUE_RE.fullmatch(parsed))
+    return False
+
+
 def _redact_runtime_options(
     runtime_options: tuple[tuple[str, str], ...],
 ) -> tuple[tuple[str, str], ...]:
     redacted: list[tuple[str, str]] = []
     for key, value in runtime_options:
-        if key in _SENSITIVE_RUNTIME_OPTION_KEYS:
-            redacted.append((key, f"sha256:{sha256_hex(value)[:16]}"))
-        else:
+        if _is_safe_runtime_option(key, value):
             redacted.append((key, value))
+        else:
+            redacted.append((key, f"sha256:{sha256_hex(value)[:16]}"))
     return tuple(redacted)
 
 

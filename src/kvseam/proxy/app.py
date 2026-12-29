@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import httpx
 from starlette.applications import Starlette
@@ -57,25 +57,73 @@ _ALLOWED_UPSTREAM_SCHEMES = frozenset({"http", "https"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_UNQUOTE_ROUNDS = 5
 _SENSITIVE_QUERY_PARAMS = frozenset(
-    {"key", "api_key", "apikey", "token", "access_token", "auth", "secret"}
+    {
+        "key",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "auth",
+        "secret",
+        "password",
+        "passwd",
+        "jwt",
+        "bearer",
+        "authorization",
+        "sig",
+        "signature",
+        "x-api-key",
+        "client_secret",
+        "session",
+    }
 )
 _SENSITIVE_QUERY_RE = re.compile(
-    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret)=)([^&\s'\"]+)"
+    r"(?i)([?&](?:"
+    + "|".join(re.escape(k) for k in sorted(_SENSITIVE_QUERY_PARAMS, key=len, reverse=True))
+    + r")=)([^&\s'\"]+)"
 )
+_ALL_QUERY_VALUE_RE = re.compile(r"([?&][^=&\s'\"]+=)([^&\s'\"]+)")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)([^/\s@'\"]+)@")
 
 
-def _sanitize_endpoint_for_storage(path: str, query: str) -> str:
+def sanitize_upstream_url(url: str, *, redact_all_query: bool = False) -> str:
+    """Strip userinfo and redact sensitive (or all) query parameter values in *url*."""
+    parts = urlsplit(url)
+    safe_netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+    safe_query = ""
+    if parts.query:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        if pairs:
+            sanitized = [
+                (
+                    k,
+                    "REDACTED" if redact_all_query or k.lower() in _SENSITIVE_QUERY_PARAMS else v,
+                )
+                for k, v in pairs
+            ]
+            safe_query = urlencode(sanitized)
+    safe_fragment = "" if redact_all_query else parts.fragment
+    return urlunsplit((parts.scheme, safe_netloc, parts.path, safe_query, safe_fragment))
+
+
+def _sanitize_endpoint_for_storage(path: str, query: str, *, redact_all: bool = False) -> str:
     if not query:
         return path
     pairs = parse_qsl(query, keep_blank_values=True)
     if not pairs:
         return path
-    sanitized = [(k, "REDACTED" if k.lower() in _SENSITIVE_QUERY_PARAMS else v) for k, v in pairs]
+    sanitized = [
+        (k, "REDACTED" if redact_all or k.lower() in _SENSITIVE_QUERY_PARAMS else v)
+        for k, v in pairs
+    ]
     return f"{path}?{urlencode(sanitized)}"
 
 
-def _redact_secret_query(text: str) -> str:
-    return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", text)
+def _redact_secret_text(text: str, *, redact_all_query: bool = False) -> str:
+    cleaned = _URL_USERINFO_RE.sub(r"\1", text)
+    if redact_all_query:
+        return _ALL_QUERY_VALUE_RE.sub(r"\1REDACTED", cleaned)
+    return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", cleaned)
 
 
 def _sanitize_errors_for_redaction(errors: list[str]) -> str:
@@ -253,7 +301,10 @@ class _ProxyRuntime:
             try:
                 self._store.ensure_session(
                     self.config.session_id,
-                    upstream_url=self.config.upstream_url,
+                    upstream_url=sanitize_upstream_url(
+                        self.config.upstream_url,
+                        redact_all_query=self.config.redact,
+                    ),
                 )
                 self._session_ready = True
             except Exception as exc:
@@ -355,7 +406,7 @@ def create_proxy_app(
         else:
             stored_raw_json = raw_body.decode("utf-8", errors="replace")
             stored_normalized = normalized
-            stored_error = _redact_secret_query("; ".join(proxy_errors)) if proxy_errors else None
+            stored_error = _redact_secret_text("; ".join(proxy_errors)) if proxy_errors else None
 
         turn = CapturedTurn(
             turn_id=uuid.uuid4().hex,
@@ -403,7 +454,7 @@ def create_proxy_app(
                 },
                 status_code=400,
             )
-        stored_endpoint = _sanitize_endpoint_for_storage(endpoint, query)
+        stored_endpoint = _sanitize_endpoint_for_storage(endpoint, query, redact_all=config.redact)
         raw_body = await request.body()
         req_headers = _filter_headers(request.headers)
         is_post = request.method.upper() == "POST"
@@ -459,7 +510,10 @@ def create_proxy_app(
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.RequestError as exc:
             return JSONResponse(
-                {"error": "upstream_unavailable", "detail": _redact_secret_query(str(exc))},
+                {
+                    "error": "upstream_unavailable",
+                    "detail": _redact_secret_text(str(exc), redact_all_query=config.redact),
+                },
                 status_code=502,
             )
 
@@ -580,5 +634,6 @@ __all__ = [
     "ProxyConfig",
     "create_proxy_app",
     "is_loopback_host",
+    "sanitize_upstream_url",
     "validate_upstream_url",
 ]

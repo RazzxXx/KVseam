@@ -694,3 +694,96 @@ def test_proxy_validates_upstream_scheme_and_warns_non_loopback(
         err = capsys.readouterr().err
         assert "WARNING:" in err
         assert non_loopback in err
+
+
+async def test_proxy_sanitizes_banner_502_and_expanded_query_params(tmp_path: Path) -> None:
+    secret_upstream = (
+        "https://alice:superpass@mock.local?api_key=UP_KEY&tenant=acme_tenant&session=UP_SESS"
+    )
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    render_proxy_banner(
+        ProxyConfig(upstream_url=secret_upstream, redact=False, db_path=tmp_path / "b.sqlite"),
+        console,
+    )
+    banner_out = buf.getvalue()
+    assert "alice" not in banner_out
+    assert "superpass" not in banner_out
+    assert "UP_KEY" not in banner_out
+    assert "UP_SESS" not in banner_out
+    assert "api_key=REDACTED" in banner_out
+    assert "session=REDACTED" in banner_out
+    assert "tenant=acme_tenant" in banner_out
+
+    def _failing_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "failed connecting to https://alice:superpass@mock.local"
+            "?password=PW1&tenant=acme_tenant&jwt=JWT1",
+            request=request,
+        )
+
+    for redact_mode in (False, True):
+        app_502 = create_proxy_app(
+            ProxyConfig(
+                upstream_url="https://alice:superpass@mock.local",
+                db_path=tmp_path / f"err_{redact_mode}.sqlite",
+                redact=redact_mode,
+            ),
+            transport=httpx.MockTransport(_failing_transport),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_502), base_url="http://proxy.local"
+        ) as client:
+            resp = await client.post("/v1/chat/completions", json={"model": "m", "messages": []})
+            assert resp.status_code == 502
+            detail = resp.json()["detail"]
+            assert "alice" not in detail
+            assert "superpass" not in detail
+            assert "PW1" not in detail
+            assert "JWT1" not in detail
+            assert "password=REDACTED" in detail
+            assert "jwt=REDACTED" in detail
+            if redact_mode:
+                assert "acme_tenant" not in detail
+                assert "tenant=REDACTED" in detail
+            else:
+                assert "tenant=acme_tenant" in detail
+
+    # Non-redact mode still redacts all expanded sensitive params while keeping alt=sse
+    upstream_app, _ = create_mock_upstream(block_size=16)
+    db_file = tmp_path / "nonredact_q.sqlite"
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="nrq"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+    qs = (
+        "password=P1&passwd=P2&jwt=J3&bearer=B4&authorization=A5"
+        "&sig=S6&signature=S7&x-api-key=X8&client_secret=C9&session=SE10&alt=sse"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            f"/v1beta/models/gemini-2.5-flash:streamGenerateContent?{qs}",
+            json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+        assert resp.status_code == 200
+    with SessionStore(db_file) as store:
+        ep = store.list_turns("nrq")[0].endpoint
+        for name in (
+            "password",
+            "passwd",
+            "jwt",
+            "bearer",
+            "authorization",
+            "sig",
+            "signature",
+            "x-api-key",
+            "client_secret",
+            "session",
+        ):
+            assert f"{name}=REDACTED" in ep
+        assert "alt=sse" in ep
+    raw_db = _sqlite_all_bytes(db_file)
+    for val in (b"P1", b"P2", b"J3", b"B4", b"A5", b"S6", b"S7", b"X8", b"C9", b"SE10"):
+        assert val not in raw_db
