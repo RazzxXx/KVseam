@@ -40,7 +40,7 @@ We recommend **`uv`** (fast Python & tool manager; it can also download Python 3
 Run KVSeam right away without creating a folder or editing your project:
 
 ```bash
-uvx --from git+https://github.com/RazzxXx/kvseam kvseam --help
+uvx --from git+https://github.com/RazzxXx/KVseam kvseam --help
 ```
 
 > **Note:** Once the first release is published to PyPI, this command will shorten to `uvx kvseam --help`.
@@ -50,20 +50,20 @@ uvx --from git+https://github.com/RazzxXx/kvseam kvseam --help
 Using `uv` (isolated global CLI, recommended):
 
 ```bash
-uv tool install git+https://github.com/RazzxXx/kvseam
+uv tool install git+https://github.com/RazzxXx/KVseam
 ```
 
 Or using standard `pip`:
 
 ```bash
-pip install git+https://github.com/RazzxXx/kvseam
+pip install git+https://github.com/RazzxXx/KVseam
 ```
 
 ### Option C — First time cloning the full repository (demos, benchmarks, contributing)
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/RazzxXx/kvseam.git
+   git clone https://github.com/RazzxXx/KVseam.git
    ```
 2. Enter the folder:
    ```bash
@@ -100,7 +100,7 @@ pip install git+https://github.com/RazzxXx/kvseam
 
 ### Your first 30-second test
 
-- **No GPU / no API key needed:** Open [`docs/demo/index.html`](demo/index.html) directly in your browser (or visit the [Live Demo](https://razzxxx.github.io/kvseam/)).
+- **No GPU / no API key needed:** Open [`docs/demo/index.html`](demo/index.html) directly in your browser (or visit the [Live Demo](https://razzxxx.github.io/KVseam/)).
 - **Generate the 0-GPU mock benchmark suite (from the cloned repo):**
   ```bash
   uv run python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
@@ -116,7 +116,7 @@ pip install git+https://github.com/RazzxXx/kvseam
   - If you installed via `uv tool install`, run `uv tool update-shell` and reopen your terminal.
   - Inside a cloned repo using `uv`, prefix commands with `uv run kvseam ...` (or call `.venv/bin/kvseam` directly on macOS/Linux, `.venv\Scripts\kvseam.exe` on Windows).
 - **Python version is older than 3.12:**
-  - Run `uv python install 3.12`, then retry `uv sync --python 3.12 --all-extras` or `uv tool install --python 3.12 git+https://github.com/RazzxXx/kvseam`.
+  - Run `uv python install 3.12`, then retry `uv sync --python 3.12 --all-extras` or `uv tool install --python 3.12 git+https://github.com/RazzxXx/KVseam`.
 - **Windows PowerShell blocks `Activate.ps1`:**
   - Use `uv` directly (`uv sync --all-extras` and `uv run kvseam ...`) so you do not need to activate a virtualenv script, or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` first.
 
@@ -158,7 +158,7 @@ Recomendamos **`uv`** (gestor rápido de Python y herramientas; incluso puede de
 Ejecuta KVSeam directamente sin crear carpetas ni tocar tus proyectos:
 
 ```bash
-uvx --from git+https://github.com/RazzxXx/kvseam kvseam --help
+uvx --from git+https://github.com/RazzxXx/KVseam kvseam --help
 ```
 
 > **Nota:** Una vez publicado el primer release en PyPI, bastará con ejecutar `uvx kvseam --help`.
@@ -168,20 +168,20 @@ uvx --from git+https://github.com/RazzxXx/kvseam kvseam --help
 Con `uv` (herramienta global aislada, recomendado):
 
 ```bash
-uv tool install git+https://github.com/RazzxXx/kvseam
+uv tool install git+https://github.com/RazzxXx/KVseam
 ```
 
 O con `pip` tradicional:
 
 ```bash
-pip install git+https://github.com/RazzxXx/kvseam
+pip install git+https://github.com/RazzxXx/KVseam
 ```
 
 ### Opción C — Primera vez clonando el repo completo (demos, benchmarks o contribuir)
 
 1. Clona el repositorio:
    ```bash
-   git clone https://github.com/RazzxXx/kvseam.git
+   git clone https://github.com/RazzxXx/KVseam.git
    ```
 2. Entra a la carpeta:
    ```bash
@@ -218,7 +218,7 @@ pip install git+https://github.com/RazzxXx/kvseam
 
 ### Tu primera prueba en 30 segundos
 
-- **Sin GPU ni API keys:** Abre [`docs/demo/index.html`](demo/index.html) directamente en tu navegador (o entra a la [Demo interactiva](https://razzxxx.github.io/kvseam/)).
+- **Sin GPU ni API keys:** Abre [`docs/demo/index.html`](demo/index.html) directamente en tu navegador (o entra a la [Demo interactiva](https://razzxxx.github.io/KVseam/)).
 - **Correr la suite mock sin GPU (desde el repo clonado):**
   ```bash
   uv run python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
@@ -234,6 +234,6 @@ pip install git+https://github.com/RazzxXx/kvseam
   - Si instalaste con `uv tool install`, ejecuta `uv tool update-shell` y reabre tu terminal.
   - Dentro del repo clonado con `uv`, antepón `uv run kvseam ...` (o ejecuta `.venv/bin/kvseam` en macOS/Linux, `.venv\Scripts\kvseam.exe` en Windows).
 - **Versión vieja de Python (menor a 3.12):**
-  - Ejecuta `uv python install 3.12` y vuelve a correr `uv sync --python 3.12 --all-extras` o `uv tool install --python 3.12 git+https://github.com/RazzxXx/kvseam`.
+  - Ejecuta `uv python install 3.12` y vuelve a correr `uv sync --python 3.12 --all-extras` o `uv tool install --python 3.12 git+https://github.com/RazzxXx/KVseam`.
 - **Windows PowerShell bloquea `Activate.ps1`:**
   - Usa `uv` directamente (`uv sync --all-extras` y `uv run kvseam ...`) para evitar scripts de activación, o habilita scripts locales con `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.

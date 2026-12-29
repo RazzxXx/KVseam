@@ -2,9 +2,9 @@
 
 **El depurador local-first de KV-Cache y Tool-Schema Drift para agentes de IA — 0 Docker, 1 archivo SQLite.**
 
-[🇺🇸 English](README.md) | 🇪🇸 Español | 📖 [Guía de instalación](docs/INSTALL.md#espanol) | 🌐 [Demo interactiva](https://razzxxx.github.io/kvseam/)
+[🇺🇸 English](README.md) | 🇪🇸 Español | 📖 [Guía de instalación](docs/INSTALL.md#espanol) | 🌐 [Demo interactiva](https://razzxxx.github.io/KVseam/)
 
-[![CI](https://github.com/RazzxXx/kvseam/actions/workflows/ci.yml/badge.svg)](https://github.com/RazzxXx/kvseam/actions/workflows/ci.yml)
+[![CI](https://github.com/RazzxXx/KVseam/actions/workflows/ci.yml/badge.svg)](https://github.com/RazzxXx/KVseam/actions/workflows/ci.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -12,28 +12,28 @@
 
 Compatible con **4 ecosistemas**: **OpenAI** (Chat Completions, Responses y llaves 2026 `prompt_cache_*`), **Anthropic Messages** (orden `tools -> system -> messages`, breakpoints `cache_control` y TTL `5m`/`1h`), **Google Gemini** (`:generateContent` / `:streamGenerateContent` con redacción de `?key=`) y **runtimes locales** (**Ollama**, **llama.cpp** `cache_prompt`/`id_slot`, **vLLM**).
 
-**[Abrir la demo interactiva de 8 turnos KV-Block X-Ray](https://razzxxx.github.io/kvseam/)** *(traza sintética en HTML autocontenido, 0 recursos externos — también disponible en [`docs/demo/index.html`](docs/demo/index.html))*
+**[Abrir la demo interactiva de 8 turnos KV-Block X-Ray](https://razzxxx.github.io/KVseam/)** *(traza sintética en HTML autocontenido, 0 recursos externos — también disponible en [`docs/demo/index.html`](docs/demo/index.html))*
 
 <details><summary>📦 Instalación rápida (¿Primera vez en este repositorio?)</summary>
 
 1. **Probar al instante sin clonar (1 comando):**
 
    ```bash
-   uvx --from git+https://github.com/RazzxXx/kvseam kvseam --help
+   uvx --from git+https://github.com/RazzxXx/KVseam kvseam --help
    ```
 
 2. **Instalar de forma permanente:**
 
    ```bash
-   uv tool install git+https://github.com/RazzxXx/kvseam
+   uv tool install git+https://github.com/RazzxXx/KVseam
    # o con pip:
-   pip install git+https://github.com/RazzxXx/kvseam
+   pip install git+https://github.com/RazzxXx/KVseam
    ```
 
 3. **Clonar el repositorio completo:**
 
    ```bash
-   git clone https://github.com/RazzxXx/kvseam.git
+   git clone https://github.com/RazzxXx/KVseam.git
    cd kvseam
    uv sync --all-extras
    ```
@@ -55,7 +55,7 @@ pip install kvseam
 Desde el código fuente:
 
 ```bash
-git clone https://github.com/RazzxXx/kvseam.git
+git clone https://github.com/RazzxXx/KVseam.git
 cd kvseam
 uv sync --frozen --extra dev --extra tokens
 ```
@@ -129,7 +129,7 @@ Suite de 5 escenarios (`uv run python benchmarks/run_scenarios.py --mode upstrea
 | `tool_schema_key_mutation` | 80.5% | 792 / 863 | 287.9 ms | `tool_schema_mutation` (x1) | 58 tok (-> 96.6%) |
 | `history_compaction_shift` | 49.9% | 591 / 857 | 465.7 ms | `history_prefix_shift` (x1) | 0 tok |
 
-*Nota de honestidad:* La demo interactiva alojada en [`razzxxx.github.io/kvseam`](https://razzxxx.github.io/kvseam/) usa una **traza sintética de 8 turnos** (generada por `kvseam demo -o docs/demo/index.html --json`, snapshot `v1.1.0`: **Theoretical Prefix Overlap** `21.4%` (`1120/5245`) -> simulado `38.6%`, **Backend Cache Hit Rate** `12.6%` (`1264/10050`), `979` tokens desperdiciados de prefijo / `68` bloques, `4336` tokens evictados, What-If rescatados `920` tok / `64` blk, costo est. actual `$0.0330` vs simulado `$0.0306` (`$0.0025` ahorro est.), ahorro est. TTL `5m -> 1h` `$0.0023`) para ilustrar causas típicas de APIs en la nube (`interleaved_request_eviction`, `parallel_cold_race`, `cache_ttl_expired`, cálculo `5m vs 1h TTL`) sin exponer prompts reales. En `tool_schema_key_mutation`, el `json.Marshal` de Go en Ollama 0.40.25 ordena internamente las llaves de mapas antes de renderizar el prompt, por lo que el turno 2 siguió pegando en caché (`424/439`); serializadores crudos y servidores MCP no canónicos sí sufren invalidaciones reales. Todas las cifras de `Solapamiento teórico` y `Rescatado (What-If)` arriba están marcadas como `ESTIMATED_CHAR_HEURISTIC` para `qwen2.5:3b` (y `tiktoken (canonical prefix)` para modelos OpenAI conocidos).
+*Nota de honestidad:* La demo interactiva alojada en [`razzxxx.github.io/KVseam`](https://razzxxx.github.io/KVseam/) usa una **traza sintética de 8 turnos** (generada por `kvseam demo -o docs/demo/index.html --json`, snapshot `v1.1.0`: **Theoretical Prefix Overlap** `21.4%` (`1120/5245`) -> simulado `38.6%`, **Backend Cache Hit Rate** `12.6%` (`1264/10050`), `979` tokens desperdiciados de prefijo / `68` bloques, `4336` tokens evictados, What-If rescatados `920` tok / `64` blk, costo est. actual `$0.0330` vs simulado `$0.0306` (`$0.0025` ahorro est.), ahorro est. TTL `5m -> 1h` `$0.0023`) para ilustrar causas típicas de APIs en la nube (`interleaved_request_eviction`, `parallel_cold_race`, `cache_ttl_expired`, cálculo `5m vs 1h TTL`) sin exponer prompts reales. En `tool_schema_key_mutation`, el `json.Marshal` de Go en Ollama 0.40.25 ordena internamente las llaves de mapas antes de renderizar el prompt, por lo que el turno 2 siguió pegando en caché (`424/439`); serializadores crudos y servidores MCP no canónicos sí sufren invalidaciones reales. Todas las cifras de `Solapamiento teórico` y `Rescatado (What-If)` arriba están marcadas como `ESTIMATED_CHAR_HEURISTIC` para `qwen2.5:3b` (y `tiktoken (canonical prefix)` para modelos OpenAI conocidos).
 
 Corre la suite determinista sin GPU en cualquier máquina:
 

@@ -59,7 +59,7 @@ When running behind **vLLM** with prefix-cache isolation via `cache_salt`:
 If you discover a security vulnerability (such as secret leakage into SQLite/JSONL, bypass of `--redact`, unsafe HTML escaping in `kvseam report`, or proxy header handling issues):
 
 1. **Do not** open a public GitHub issue with exploit details or sensitive traces.
-2. Open a private GitHub Security Advisory via the repository's **Security** tab (`https://github.com/RazzxXx/kvseam/security/advisories/new`).
+2. Open a private GitHub Security Advisory via the repository's **Security** tab (`https://github.com/RazzxXx/KVseam/security/advisories/new`).
 3. Include a minimal reproduction payload (with synthetic secrets), the KVSeam version (`kvseam --version`), and Python/OS versions.
 
 We will acknowledge reports promptly and coordinate a fix before public disclosure.
