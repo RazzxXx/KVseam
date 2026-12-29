@@ -116,6 +116,10 @@ def test_html_report_self_contained_xss_safe_and_complete() -> None:
     assert "Est. Cost & TTL Impact (5m vs 1h)" in html
     assert "Local inference ($0 API cost" in html
     assert "evicted=" in html
+    assert "Theoretical Prefix Overlap" in html
+    assert "Backend Cache Hit Rate" in html
+    assert "tiktoken (canonical prefix)" in html
+    assert "exact tokenizer" not in html
 
 
 def test_cli_report_command(tmp_path: Path) -> None:

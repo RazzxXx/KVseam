@@ -354,8 +354,9 @@ def analyze_cmd(
     summary_body = (
         f"[bold]Session:[/bold]           {_safe_markup(analysis.session_id)} "
         f"({analysis.turn_count} turns)\n"
-        f"[bold]Prefix Reuse Rate:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}{est_note}\n"
-        f"[bold]Backend Hit Rate:[/bold]  {_fmt_pct(analysis.backend_cache_hit_rate)} "
+        f"[bold]Theoretical Prefix Overlap:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}"
+        f"{est_note}\n"
+        f"[bold]Backend Cache Hit Rate:[/bold]     {_fmt_pct(analysis.backend_cache_hit_rate)} "
         f"(cached={cached_val} / prompt={prompt_val})\n"
         f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "
         f"{analysis.total_evicted_tokens} tok (backend) | "
@@ -483,10 +484,12 @@ def simulate_cmd(
         else "-"
     )
     header = (
-        f"[bold]Baseline Reuse:[/bold]  {_fmt_pct(sim.baseline_prefix_reuse_rate)} "
+        f"[bold]Theoretical Overlap (Baseline):[/bold]  "
+        f"{_fmt_pct(sim.baseline_prefix_reuse_rate)} "
         f"(wasted={sim.baseline_wasted_tokens} tok, "
         f"{sim.baseline_invalidated_blocks} blk){est_note}\n"
-        f"[bold]Simulated Reuse:[/bold] {_fmt_pct(sim.simulated_prefix_reuse_rate)} "
+        f"[bold]Theoretical Overlap (Simulated):[/bold] "
+        f"{_fmt_pct(sim.simulated_prefix_reuse_rate)} "
         f"(wasted={sim.simulated_wasted_tokens} tok, "
         f"{sim.simulated_invalidated_blocks} blk)\n"
         f"[bold]Rescued:[/bold]         [green]{sim.tokens_rescued} tokens / "
@@ -516,8 +519,21 @@ def gate_cmd(
     source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
     min_prefix_reuse: Annotated[
         float,
-        typer.Option("--min-prefix-reuse", help="Minimum acceptable prefix reuse rate (0..1)."),
+        typer.Option(
+            "--min-prefix-reuse",
+            help="Minimum acceptable theoretical prefix overlap rate (0..1).",
+        ),
     ] = 0.85,
+    min_backend_hit_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--min-backend-hit-rate",
+            help=(
+                "Optional minimum backend-reported cache hit rate (0..1). "
+                "Fails explicitly if backend cache telemetry is missing."
+            ),
+        ),
+    ] = None,
     max_tool_drift: Annotated[
         int | None,
         typer.Option(
@@ -594,9 +610,21 @@ def gate_cmd(
 
     if analysis.prefix_reuse_rate < min_prefix_reuse:
         failures.append(
-            f"prefix_reuse_rate {_fmt_pct(analysis.prefix_reuse_rate)} < "
+            f"theoretical_prefix_overlap {_fmt_pct(analysis.prefix_reuse_rate)} < "
             f"threshold {_fmt_pct(min_prefix_reuse)}"
         )
+
+    if min_backend_hit_rate is not None:
+        if analysis.backend_cache_hit_rate is None:
+            failures.append(
+                f"backend_cache_hit_rate unavailable: trace lacks backend cache telemetry "
+                f"(required >= {_fmt_pct(min_backend_hit_rate)})"
+            )
+        elif analysis.backend_cache_hit_rate < min_backend_hit_rate:
+            failures.append(
+                f"backend_cache_hit_rate {_fmt_pct(analysis.backend_cache_hit_rate)} < "
+                f"threshold {_fmt_pct(min_backend_hit_rate)}"
+            )
 
     tool_causes = {RootCauseCode.TOOL_ORDER_DRIFT, RootCauseCode.TOOL_SCHEMA_MUTATION}
     tool_drift_turns = [
@@ -623,6 +651,7 @@ def gate_cmd(
             passed=passed,
             failures=failures,
             min_prefix_reuse=min_prefix_reuse,
+            min_backend_hit_rate=min_backend_hit_rate,
             max_tool_drift=max_tool_drift,
         )
         if markdown_out is not None:
@@ -643,8 +672,19 @@ def gate_cmd(
                     err=True,
                 )
 
+    if analysis.total_evicted_tokens > 0 and not fail_on_break:
+        console.print(
+            f"[yellow]Warning:[/yellow] {analysis.total_evicted_tokens} backend-evicted token(s) "
+            "detected (pass --fail-on-break to fail on evictions)."
+        )
+
+    ratios_summary = (
+        f"theoretical_prefix_overlap={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"backend_cache_hit_rate={_fmt_pct(analysis.backend_cache_hit_rate)}"
+    )
+
     if failures:
-        console.print("[bold red]GATE FAILED[/bold red]")
+        console.print(f"[bold red]GATE FAILED[/bold red] ({ratios_summary})")
         for msg in failures:
             console.print(f"  - {_safe_markup(msg)}")
         culprits = [
@@ -663,7 +703,7 @@ def gate_cmd(
     console.print(
         f"[bold green]GATE PASSED[/bold green] "
         f"(session={_safe_markup(analysis.session_id)}, "
-        f"prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"{ratios_summary}, "
         f"tool_drift={len(tool_drift_turns)})"
     )
 
@@ -983,13 +1023,19 @@ def audit_claude_cmd(
         return
 
     console = Console()
+    unpriced_total = report.main.unpriced_turns + report.subagents.unpriced_turns
+    unpriced_line = (
+        f"\n[yellow]Unpriced Turns:[/yellow]   {unpriced_total} (missing/unknown model)"
+        if unpriced_total > 0
+        else ""
+    )
     summary = (
         f"[bold]Files Scanned:[/bold]    {report.files_scanned}\n"
         f"[bold]Events -> Turns:[/bold]  {report.raw_events_seen} raw -> "
         f"{report.deduplicated_turns} deduplicated\n"
         f"[bold]Pricing As Of:[/bold]    {_safe_markup(report.pricing_as_of)} "
         f"(est. input+cache USD only)\n"
-        f"[dim]{_safe_markup(report.methodology)}[/dim]"
+        f"[dim]{_safe_markup(report.methodology)}[/dim]{unpriced_line}"
     )
     console.print(Panel(summary, title="kvseam audit-claude", border_style="cyan"))
 
@@ -1083,7 +1129,7 @@ def demo_cmd(
         console = Console()
         body = (
             f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
-            f"[bold]Prefix Reuse:[/bold]      {_fmt_pct(simulation.baseline_prefix_reuse_rate)} "
+            f"[bold]Theoretical Overlap:[/bold] {_fmt_pct(simulation.baseline_prefix_reuse_rate)} "
             f"-> [green]{_fmt_pct(simulation.simulated_prefix_reuse_rate)}[/green] "
             f"(rescued {simulation.tokens_rescued} tok / {simulation.blocks_rescued} blk)\n"
             f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "

@@ -11,6 +11,7 @@ from kvseam.analyzer.diagnostics import analyze_session, strip_volatile_patterns
 from kvseam.analyzer.pricing import ModelPricing, calculate_turn_input_cost_usd, resolve_pricing
 from kvseam.models import (
     CapturedTurn,
+    RootCauseCode,
     SystemBlock,
     ToolSpec,
     build_raw_prefix_bytes,
@@ -398,29 +399,48 @@ def simulate_what_if(
         unit = pricing.input_per_mtok_usd / 1_000_000.0
         read_unit = unit * pricing.cache_read_multiplier
         total_prompt = sum(_turn_prompt_tokens(t) for t in ordered)
-        cached_base = baseline.reused_prefix_tokens
         cached_sim = combined.reused_prefix_tokens
-        has_split_writes = any(
-            t.telemetry.cache_creation_5m_tokens is not None
-            or t.telemetry.cache_creation_1h_tokens is not None
-            for t in ordered
-        )
-        if has_split_writes:
-            est_actual_cost = round(
-                sum(
-                    calculate_turn_input_cost_usd(
-                        t.telemetry,
-                        pricing,
-                        fallback_prompt_tokens=_turn_prompt_tokens(t),
+        actual_cost_sum = 0.0
+        turns_by_seq = {t.seq_num: t for t in ordered}
+        for idx, turn in enumerate(ordered):
+            tel = turn.telemetry
+            has_backend_cache = (
+                tel.cached_tokens is not None
+                or tel.cache_creation_tokens is not None
+                or tel.cache_creation_5m_tokens is not None
+                or tel.cache_creation_1h_tokens is not None
+            )
+            turn_prompt = _turn_prompt_tokens(turn)
+            if has_backend_cache:
+                actual_cost_sum += calculate_turn_input_cost_usd(
+                    tel,
+                    pricing,
+                    fallback_prompt_tokens=turn_prompt,
+                )
+            else:
+                if idx == 0:
+                    turn_reused = 0
+                else:
+                    rep = baseline.turn_reports[idx - 1]
+                    is_evicted = (
+                        rep.evicted_tokens > 0
+                        or RootCauseCode.INTERLEAVED_REQUEST_EVICTION in rep.root_causes
                     )
-                    for t in ordered
-                ),
-                6,
-            )
-        else:
-            est_actual_cost = round(
-                max(0, total_prompt - cached_base) * unit + cached_base * read_unit, 6
-            )
+                    ref_turn = (
+                        turns_by_seq.get(rep.compared_to_seq_num, ordered[idx - 1])
+                        if rep.compared_to_seq_num is not None
+                        else ordered[idx - 1]
+                    )
+                    ref_cap = _turn_prompt_tokens(ref_turn)
+                    turn_reused = (
+                        0
+                        if is_evicted
+                        else min(rep.alignment.reusable_blocks * block_size, ref_cap, turn_prompt)
+                    )
+                actual_cost_sum += (
+                    max(0, turn_prompt - turn_reused) * unit + turn_reused * read_unit
+                )
+        est_actual_cost = round(actual_cost_sum, 6)
         est_sim_cost = round(max(0, total_prompt - cached_sim) * unit + cached_sim * read_unit, 6)
         wasted_plus_evicted = baseline.wasted_recompute_tokens + baseline.total_evicted_tokens
         est_wasted_cost = round(wasted_plus_evicted * (unit - read_unit), 6)

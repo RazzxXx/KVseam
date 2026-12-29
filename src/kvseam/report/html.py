@@ -380,13 +380,14 @@ _HTML_TEMPLATE = """<!doctype html>
     ? analysis.backend_cached_tokens + " backend cached"
     : "not reported";
 
-  var reuseLabel = analysis.is_estimated ? "estimated boundaries" : "exact tokenizer";
+  var reuseLabel = analysis.is_estimated ? "estimated boundaries" : "tiktoken (canonical prefix)";
   var evictedTot = analysis.total_evicted_tokens || 0;
   var wasteSub = backendText + " | " + evictedTot + " evicted | " +
     analysis.invalidated_blocks + " blk inv.";
   var ttftVal = fmtMs(analysis.ttft_p50_ms) + " / " + fmtMs(analysis.ttft_p95_ms);
   var kpiItems = [
-    ["Prefix Reuse Rate", fmtPct(analysis.prefix_reuse_rate), reuseLabel],
+    ["Theoretical Prefix Overlap", fmtPct(analysis.prefix_reuse_rate), reuseLabel],
+    ["Backend Cache Hit Rate", fmtPct(analysis.backend_cache_hit_rate), backendText],
     ["Wasted / Evicted", analysis.wasted_recompute_tokens + " / " + evictedTot + " tok", wasteSub],
     ["TTFT p50 / p95", ttftVal, "measured at proxy"],
     ["Top Root Cause", topCause, topCount]

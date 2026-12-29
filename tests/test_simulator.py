@@ -177,3 +177,61 @@ def test_simulator_ttl_5m_vs_1h_upgrade_vs_stay() -> None:
     assert sim_fast.ttl_simulation is not None
     assert sim_fast.ttl_simulation.pauses_between_5m_and_1h == 0
     assert sim_fast.ttl_simulation.recommendation == "stay_5m"
+
+
+def test_simulator_actual_cost_uses_backend_telemetry_with_write_surcharge() -> None:
+    payload = {
+        "model": "claude-sonnet-4-20250514",
+        "system": " ".join(f"rule_{i}" for i in range(40)),
+        "messages": [{"role": "user", "content": "analyze"}],
+    }
+    raw = json.dumps(payload)
+    norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/messages")
+    t1 = CapturedTurn(
+        turn_id="wc-1",
+        session_id="wc",
+        seq_num=1,
+        timestamp_utc="2026-12-27T00:00:00+00:00",
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-sonnet-4-20250514",
+        ttft_ms=50.0,
+        total_latency_ms=100.0,
+        status_code=200,
+        streamed=True,
+        request_raw_json=raw,
+        normalized_payload=norm,
+        telemetry=CacheTelemetry(
+            prompt_tokens=1200,
+            cached_tokens=0,
+            cache_creation_tokens=1000,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        ),
+    )
+    # Identical prefix on turn 2, but backend evicted and rewrote cache at 1.25x surcharge.
+    t2 = CapturedTurn(
+        turn_id="wc-2",
+        session_id="wc",
+        seq_num=2,
+        timestamp_utc="2026-12-27T00:00:10+00:00",
+        provider=ProviderFormat.ANTHROPIC_MESSAGES,
+        endpoint="/v1/messages",
+        model="claude-sonnet-4-20250514",
+        ttft_ms=50.0,
+        total_latency_ms=100.0,
+        status_code=200,
+        streamed=True,
+        request_raw_json=raw,
+        normalized_payload=norm,
+        telemetry=CacheTelemetry(
+            prompt_tokens=1200,
+            cached_tokens=0,
+            cache_creation_tokens=1000,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        ),
+    )
+    sim = simulate_what_if([t1, t2], block_size=16)
+    # Per turn ($3/MTok input, 1.25x 5m write): (200 * 1.0 + 1000 * 1.25) * 3 / 1e6 = 0.00435
+    # Two turns = 0.0087
+    assert sim.est_actual_cost_usd is not None
+    assert abs(sim.est_actual_cost_usd - 0.0087) < 1e-6

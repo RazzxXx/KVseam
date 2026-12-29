@@ -19,6 +19,7 @@ def render_gate_markdown(
     passed: bool,
     failures: Sequence[str] = (),
     min_prefix_reuse: float = 0.85,
+    min_backend_hit_rate: float | None = None,
     max_tool_drift: int | None = None,
 ) -> str:
     """Render a clean Markdown gate report suitable for ``GITHUB_STEP_SUMMARY``."""
@@ -27,6 +28,9 @@ def render_gate_markdown(
     top_count = analysis.root_cause_counts[0][1] if analysis.root_cause_counts else 0
     mode_note = " (estimated)" if analysis.is_estimated else ""
     backend_hit = _fmt_pct(analysis.backend_cache_hit_rate)
+    backend_limit = (
+        f" (min `{_fmt_pct(min_backend_hit_rate)}`)" if min_backend_hit_rate is not None else ""
+    )
     tool_limit = "unlimited" if max_tool_drift is None else str(max_tool_drift)
 
     cost_line = (
@@ -48,9 +52,9 @@ def render_gate_markdown(
         "| Metric | Value |",
         "| --- | --- |",
         f"| Session | `{analysis.session_id}` ({analysis.turn_count} turns) |",
-        f"| Prefix Reuse Rate | {_fmt_pct(analysis.prefix_reuse_rate)}{mode_note} "
+        f"| Theoretical Prefix Overlap | {_fmt_pct(analysis.prefix_reuse_rate)}{mode_note} "
         f"(min `{_fmt_pct(min_prefix_reuse)}`) |",
-        f"| Backend Cache Hit Rate | {backend_hit} |",
+        f"| Backend Cache Hit Rate | {backend_hit}{backend_limit} |",
         f"| Wasted / Evicted Tokens | {analysis.wasted_recompute_tokens} prefix / "
         f"{analysis.total_evicted_tokens} evicted "
         f"({analysis.invalidated_blocks} blocks @ {analysis.block_size} tok/blk) |",

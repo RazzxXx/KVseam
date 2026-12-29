@@ -530,6 +530,26 @@ def test_cache_ttl_expired_evicted_tokens_dedup_and_breakpoint_audit() -> None:
     assert ret_rep.root_causes == (RootCauseCode.INTERLEAVED_REQUEST_EVICTION,)
     assert ret_rep.evicted_tokens == 160
     assert analysis.total_evicted_tokens == 160
+    # Denominator for interleaved eviction must use ancestor i1 (not tiny auxiliary i2),
+    # and evicted turn i3 must NOT count as a reused hit.
+    from kvseam.models import count_tokens
+
+    i1_toks = count_tokens(
+        i1.normalized_payload.raw_prefix_bytes.decode("utf-8"), model=i1.model
+    ).count
+    i2_toks = count_tokens(
+        i2.normalized_payload.raw_prefix_bytes.decode("utf-8"), model=i2.model
+    ).count
+    assert i1_toks > i2_toks
+    assert analysis.comparable_prior_tokens == i1_toks + i1_toks
+    assert analysis.reused_prefix_tokens == 0
+    assert analysis.prefix_reuse_rate == 0.0
+
+    # TTL-expired evicted turn (evicted_tokens > 0) must NOT count as a reused hit.
+    ttl_analysis = analyze_session([t1, t2_expired], block_size=16, ttl_seconds=300)
+    assert ttl_analysis.turn_reports[0].evicted_tokens == 2048
+    assert ttl_analysis.reused_prefix_tokens == 0
+    assert ttl_analysis.prefix_reuse_rate == 0.0
 
     # BREAKPOINT_MISCONFIGURED: >4 breakpoints + trailing uncached tool_results
     bp_payload = {

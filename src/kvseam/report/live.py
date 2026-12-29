@@ -94,7 +94,8 @@ def render_live_dashboard(
     )
     kpi_table = Table(expand=True, show_header=True, header_style="bold cyan")
     kpi_table.add_column("Turns", justify="right")
-    kpi_table.add_column("Prefix Reuse", justify="right")
+    kpi_table.add_column("Theoretical Overlap", justify="right")
+    kpi_table.add_column("Backend Hit Rate", justify="right")
     kpi_table.add_column("Cached / Evicted", justify="right")
     kpi_table.add_column("Wasted Prefill", justify="right")
     kpi_table.add_column("TTFT p50 / p95", justify="right")
@@ -102,6 +103,7 @@ def render_live_dashboard(
     kpi_table.add_row(
         str(analysis.turn_count),
         _fmt_pct(analysis.prefix_reuse_rate),
+        _fmt_pct(analysis.backend_cache_hit_rate),
         f"{cached_val} / {analysis.total_evicted_tokens} tok",
         f"{analysis.wasted_recompute_tokens} tok ({analysis.invalidated_blocks} blk)",
         f"{_fmt_ms(analysis.ttft_p50_ms)} / {_fmt_ms(analysis.ttft_p95_ms)}",

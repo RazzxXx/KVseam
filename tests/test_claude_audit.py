@@ -233,3 +233,39 @@ def test_claude_audit_covers_all_four_real_world_traps(tmp_path: Path) -> None:
     assert "Lane Breakdown" in res_rich.output
     assert "main" in res_rich.output
     assert "subagents" in res_rich.output
+
+
+def test_claude_audit_missing_model_unpriced_and_streaming_bad_utf8(tmp_path: Path) -> None:
+    transcript = tmp_path / "missing_model.jsonl"
+    valid_line = (
+        json.dumps(
+            {
+                "requestId": "req_nomodel",
+                "sessionId": "s-nomodel",
+                "timestamp": "2026-12-27T00:00:00Z",
+                "message": {
+                    "id": "m1",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 100,
+                        "cache_creation_input_tokens": 200,
+                    },
+                },
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    bad_utf8_line = b'{"broken": "\xff\xfe"}\n'
+    transcript.write_bytes(bad_utf8_line + valid_line)
+
+    report = audit_claude_transcripts(transcript)
+    assert report.files_scanned == 1
+    assert report.deduplicated_turns == 1
+    assert report.main.unpriced_turns == 1
+    assert report.main.est_input_cache_cost_usd is None
+
+    res = runner.invoke(cli_app, ["audit-claude", str(transcript)])
+    assert res.exit_code == 0
+    assert "Unpriced Turns:" in res.output

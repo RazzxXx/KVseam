@@ -1161,15 +1161,24 @@ def analyze_session(
     invalidated_blocks_total = 0
     cause_counter: Counter[RootCauseCode] = Counter()
 
+    turns_by_seq = {t.seq_num: t for t in ordered}
     for r_idx, rep in enumerate(reports):
-        prev_turn = ordered[r_idx]
-        prev_norm = prev_turn.normalized_payload
-        if prev_norm is not None:
-            prev_text = prev_norm.raw_prefix_bytes.decode("utf-8", errors="replace")
-            prev_tokens = count_tokens(prev_text, model=prev_turn.model or None).count
-            reused_tokens = min(rep.alignment.reusable_blocks * block_size, prev_tokens)
-            reused_total += reused_tokens
-            comparable_prior_total += prev_tokens
+        ref_turn = (
+            turns_by_seq.get(rep.compared_to_seq_num, ordered[r_idx])
+            if rep.compared_to_seq_num is not None
+            else ordered[r_idx]
+        )
+        is_evicted_turn = (
+            rep.evicted_tokens > 0 or RootCauseCode.INTERLEAVED_REQUEST_EVICTION in rep.root_causes
+        )
+        ref_norm = ref_turn.normalized_payload
+        if ref_norm is not None:
+            ref_text = ref_norm.raw_prefix_bytes.decode("utf-8", errors="replace")
+            ref_tokens = count_tokens(ref_text, model=ref_turn.model or None).count
+            comparable_prior_total += ref_tokens
+            if not is_evicted_turn:
+                reused_tokens = min(rep.alignment.reusable_blocks * block_size, ref_tokens)
+                reused_total += reused_tokens
         wasted_total += rep.alignment.wasted_recompute_tokens
         evicted_total += rep.evicted_tokens
         invalidated_blocks_total += rep.alignment.invalidated_blocks

@@ -277,3 +277,100 @@ def test_cli_sanitizes_terminal_escapes_and_preserves_json(tmp_path: Path) -> No
     res_audit_json = runner.invoke(cli_app, ["audit-claude", str(claude_file), "--json"])
     assert res_audit_json.exit_code == 0
     assert json.loads(res_audit_json.output)["sessions"][0]["session_id"] == evil
+
+
+def test_cli_gate_min_backend_hit_rate_and_eviction_warning(tmp_path: Path) -> None:
+    # 1. Missing backend cache telemetry -> MUST fail when --min-backend-hit-rate is set.
+    no_tel_db = tmp_path / "no_tel.sqlite"
+    raw = json.dumps(
+        {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Stable policy " * 20},
+                {"role": "user", "content": "hello"},
+            ],
+        }
+    )
+    norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+    with SessionStore(no_tel_db) as store:
+        for seq in (1, 2):
+            store.record_turn(
+                CapturedTurn(
+                    turn_id=f"nt-{seq}",
+                    session_id="nt",
+                    seq_num=seq,
+                    timestamp_utc=f"2026-12-27T00:00:0{seq}+00:00",
+                    provider=ProviderFormat.OPENAI_CHAT,
+                    endpoint="/v1/chat/completions",
+                    model="gpt-4o",
+                    ttft_ms=10.0,
+                    total_latency_ms=20.0,
+                    status_code=200,
+                    streamed=False,
+                    request_raw_json=raw,
+                    normalized_payload=norm,
+                    telemetry=CacheTelemetry(prompt_tokens=64, cached_tokens=None),
+                )
+            )
+    res_missing = runner.invoke(
+        cli_app,
+        [
+            "gate",
+            str(no_tel_db),
+            "--min-prefix-reuse",
+            "0.0",
+            "--min-backend-hit-rate",
+            "0.5",
+        ],
+    )
+    assert res_missing.exit_code == 1
+    assert "backend_cache_hit_rate unavailable" in res_missing.output
+
+    # 2. Evicted backend cache -> fails --min-backend-hit-rate and warns without --fail-on-break.
+    ev_db = tmp_path / "evicted.sqlite"
+    with SessionStore(ev_db) as store:
+        for seq in (1, 2):
+            store.record_turn(
+                CapturedTurn(
+                    turn_id=f"ev-{seq}",
+                    session_id="ev",
+                    seq_num=seq,
+                    timestamp_utc=f"2026-12-27T00:00:0{seq}+00:00",
+                    provider=ProviderFormat.OPENAI_CHAT,
+                    endpoint="/v1/chat/completions",
+                    model="gpt-4o",
+                    ttft_ms=10.0,
+                    total_latency_ms=20.0,
+                    status_code=200,
+                    streamed=False,
+                    request_raw_json=raw,
+                    normalized_payload=norm,
+                    telemetry=CacheTelemetry(
+                        prompt_tokens=2048,
+                        cached_tokens=0,
+                        token_count_mode=TokenCountMode.BACKEND_REPORTED,
+                    ),
+                )
+            )
+    res_ev_warn = runner.invoke(
+        cli_app,
+        ["gate", str(ev_db), "--min-prefix-reuse", "0.0"],
+    )
+    assert res_ev_warn.exit_code == 0
+    assert "backend-evicted token" in res_ev_warn.output
+    assert "theoretical_prefix_overlap=" in res_ev_warn.output
+    assert "backend_cache_hit_rate=" in res_ev_warn.output
+
+    res_ev_fail = runner.invoke(
+        cli_app,
+        [
+            "gate",
+            str(ev_db),
+            "--min-prefix-reuse",
+            "0.0",
+            "--min-backend-hit-rate",
+            "0.5",
+        ],
+    )
+    assert res_ev_fail.exit_code == 1
+    assert "backend_cache_hit_rate 0.0% < threshold 50.0%" in res_ev_fail.output
