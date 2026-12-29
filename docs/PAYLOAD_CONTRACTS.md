@@ -12,7 +12,7 @@ TOOL:{"name":<str>,"description":<str>,"parameters":<wire-order-json-str>}
 MSG:{"content":<str>,"name":<str|null>,"role":<str>,"tool_call_id":<str|null>}
 ```
 
-Nota de fidelidad de wire en `TOOL:`: se serializa con `sort_keys=False` para que el reordenamiento de llaves dentro de un JSON Schema MCP se refleje como divergencia real en `raw_prefix_bytes` y `prefix_hash`. Además, cada `ToolSpec` (alias `ToolSnapshot`) conserva tanto `schema_hash` (hash normalizado con `sort_keys=True`) como `raw_schema_hash` (hash sensible al orden de llaves en el wire).
+Nota de fidelidad de wire en `TOOL:`: se serializa con `sort_keys=False` (`wire_json`) para que el reordenamiento de llaves dentro de un JSON Schema MCP se refleje como divergencia real en `raw_prefix_bytes` y `prefix_hash`. En cambio, los bloques estructurados dentro de `messages[].content` se canonizan con `sort_keys=True` para evitar falsos positivos por orden de claves en contenido no-schema. Además, cada `ToolSpec` (alias `ToolSnapshot`) conserva tanto `schema_hash` (hash normalizado con `sort_keys=True`) como `raw_schema_hash` (hash sensible al orden de llaves en el wire).
 
 Orden real por proveedor:
 - **Anthropic Messages (`/v1/messages`):** `TOOL: -> SYS: -> MSG:` (física real de prompt caching de Anthropic).

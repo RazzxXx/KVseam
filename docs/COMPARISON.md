@@ -4,7 +4,7 @@ Different tools in the LLM prompt-caching ecosystem solve different slices of th
 
 ## Feature Overview
 
-| Capability | KVSeam (`v1.0.0`) | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `cachebreak` | Native `/usage` |
+| Capability | KVSeam (`v1.1.0`) | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `cachebreak` | Native `/usage` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Offline replay & diff (`SQLite` / `JSONL`) | Yes | Yes | Partial | No | Yes | No |
 | Transparent local HTTP/SSE proxy (fail-open) | Yes | No | Yes | Yes (Claude-specific) | No | No |
