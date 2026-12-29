@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from kvseam.models import (
     CacheTelemetry,
@@ -165,7 +168,18 @@ class SessionStore:
         self._conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._closed = False
+        self._sidecars_tightened = False
         self._initialize()
+
+    def _tighten_file_permissions(self) -> None:
+        if os.name != "posix" or self._db_path_str == ":memory:":
+            return
+        wal_path = f"{self._db_path_str}-wal"
+        shm_path = f"{self._db_path_str}-shm"
+        for path_str in (self._db_path_str, wal_path, shm_path):
+            with suppress(OSError):
+                os.chmod(path_str, 0o600)
+        self._sidecars_tightened = os.path.exists(wal_path) and os.path.exists(shm_path)
 
     @property
     def db_path(self) -> str:
@@ -222,6 +236,7 @@ class SessionStore:
                         " VALUES (?, ?)",
                         (SCHEMA_VERSION, _utc_now_iso()),
                     )
+            self._tighten_file_permissions()
 
     def get_schema_version(self) -> int:
         with self._lock:
@@ -267,7 +282,11 @@ class SessionStore:
                     )
             info = self._get_session_unlocked(session_id)
             assert info is not None
-            return info
+        if not self._sidecars_tightened:
+            with self._lock:
+                if not self._sidecars_tightened:
+                    self._tighten_file_permissions()
+        return info
 
     def _get_session_unlocked(self, session_id: str) -> SessionInfo | None:
         row = self._conn.execute(
@@ -404,7 +423,11 @@ class SessionStore:
                     tel.cache_creation_1h_tokens,
                 ),
             )
-            return stored
+        if not self._sidecars_tightened:
+            with self._lock:
+                if not self._sidecars_tightened:
+                    self._tighten_file_permissions()
+        return stored
 
     def get_turn(self, turn_id: str) -> CapturedTurn | None:
         with self._lock:
@@ -452,9 +475,62 @@ class SessionStore:
         self.close()
 
 
+def _query_readonly_uri(uri: str, session_id: str | None) -> tuple[str, list[CapturedTurn]]:
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        resolved = session_id
+        if resolved is None:
+            row = conn.execute(
+                "SELECT session_id FROM sessions ORDER BY created_at_utc ASC, session_id ASC"
+            ).fetchall()
+            if not row:
+                return "waiting", []
+            resolved = str(row[-1]["session_id"])
+        turn_rows = conn.execute(
+            "SELECT * FROM turns WHERE session_id = ? ORDER BY seq_num ASC",
+            (resolved,),
+        ).fetchall()
+        return resolved, [_row_to_turn(r) for r in turn_rows]
+    finally:
+        conn.close()
+
+
+def read_turns_readonly(
+    db_path: Path | str,
+    session_id: str | None = None,
+) -> tuple[str, list[CapturedTurn]]:
+    """Read session turns without issuing DDL; fall back to ``immutable=1`` only when RO fails."""
+    target = Path(db_path)
+    if not target.exists() or target.stat().st_size == 0:
+        return (session_id or "waiting"), []
+
+    encoded = quote(str(target.resolve()), safe="/:")
+    ro_uri = f"file:{encoded}?mode=ro"
+    try:
+        return _query_readonly_uri(ro_uri, session_id)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg or "malformed" in msg or "not a database" in msg:
+            raise
+        ro_failure = (
+            "readonly" in msg
+            or "unable to open" in msg
+            or "permission" in msg
+            or not os.access(target, os.W_OK)
+            or not os.access(target.parent, os.W_OK)
+        )
+        if not ro_failure:
+            raise
+        immutable_uri = f"file:{encoded}?mode=ro&immutable=1"
+        return _query_readonly_uri(immutable_uri, session_id)
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "SessionStore",
     "export_turns_jsonl",
     "load_jsonl",
+    "read_turns_readonly",
 ]

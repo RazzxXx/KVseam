@@ -5,12 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from rich.console import Group
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from kvseam.analyzer import analyze_session, simulate_what_if
+from kvseam.analyzer import SimulationReport, analyze_session, simulate_what_if
 from kvseam.models import CapturedTurn, RootCauseCode, TokenCountMode
+from kvseam.report.terminal import sanitize_terminal_text
+
+
+def _safe_markup(value: str) -> str:
+    return rich_escape(sanitize_terminal_text(value))
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -41,6 +47,8 @@ def render_live_dashboard(
     heal: bool = False,
     redact: bool = False,
     max_rows: int = 10,
+    include_simulation: bool = True,
+    simulation: SimulationReport | None = None,
 ) -> Group:
     """Build a Rich renderable summarizing live KV-cache telemetry for *turns*."""
     ordered = sorted(turns, key=lambda t: t.seq_num)
@@ -50,13 +58,15 @@ def render_live_dashboard(
         block_size=block_size,
         ttl_seconds=ttl_seconds,
     )
-    simulation = simulate_what_if(
-        ordered,
-        session_id=session_id,
-        block_size=block_size,
-        input_price_per_mtok=input_price_per_mtok,
-        ttl_seconds=ttl_seconds,
-    )
+    active_sim = simulation
+    if active_sim is None and include_simulation:
+        active_sim = simulate_what_if(
+            ordered,
+            session_id=session_id,
+            block_size=block_size,
+            input_price_per_mtok=input_price_per_mtok,
+            ttl_seconds=ttl_seconds,
+        )
 
     mode_flags: list[str] = []
     if heal:
@@ -66,8 +76,8 @@ def render_live_dashboard(
     mode_str = " ".join(mode_flags) if mode_flags else "[dim]PASSTHROUGH[/dim]"
 
     hdr_text = (
-        f"[bold]Session:[/bold] {analysis.session_id}   "
-        f"[bold]Target:[/bold] {target_label}   "
+        f"[bold]Session:[/bold] {_safe_markup(analysis.session_id)}   "
+        f"[bold]Target:[/bold] {_safe_markup(target_label)}   "
         f"[bold]Mode:[/bold] {mode_str}\n"
         f"[bold]Tokens:[/bold]  {_token_provenance_label(ordered)}   "
         f"[bold]Block Size:[/bold] {block_size} tok"
@@ -78,13 +88,14 @@ def render_live_dashboard(
         str(analysis.backend_cached_tokens) if analysis.backend_cached_tokens is not None else "-"
     )
     savings_val = (
-        f"est. ${simulation.est_savings_usd:.4f}"
-        if simulation.est_savings_usd is not None
-        else "Local / $0"
+        f"est. ${active_sim.est_savings_usd:.4f}"
+        if (active_sim is not None and active_sim.est_savings_usd is not None)
+        else ("-" if active_sim is None else "Local / $0")
     )
     kpi_table = Table(expand=True, show_header=True, header_style="bold cyan")
     kpi_table.add_column("Turns", justify="right")
-    kpi_table.add_column("Prefix Reuse", justify="right")
+    kpi_table.add_column("Theoretical Overlap", justify="right")
+    kpi_table.add_column("Backend Hit Rate", justify="right")
     kpi_table.add_column("Cached / Evicted", justify="right")
     kpi_table.add_column("Wasted Prefill", justify="right")
     kpi_table.add_column("TTFT p50 / p95", justify="right")
@@ -92,6 +103,7 @@ def render_live_dashboard(
     kpi_table.add_row(
         str(analysis.turn_count),
         _fmt_pct(analysis.prefix_reuse_rate),
+        _fmt_pct(analysis.backend_cache_hit_rate),
         f"{cached_val} / {analysis.total_evicted_tokens} tok",
         f"{analysis.wasted_recompute_tokens} tok ({analysis.invalidated_blocks} blk)",
         f"{_fmt_ms(analysis.ttft_p50_ms)} / {_fmt_ms(analysis.ttft_p95_ms)}",
@@ -127,11 +139,11 @@ def render_live_dashboard(
                 flags.append("[fail-open]")
             turns_table.add_row(
                 str(turn.seq_num),
-                Text(turn.model or "-"),
+                Text(sanitize_terminal_text(turn.model or "-")),
                 _fmt_ms(turn.ttft_ms),
                 f"{c_str}/{p_str}",
-                Text(cause_str),
-                Text(" ".join(flags) or "-"),
+                Text(sanitize_terminal_text(cause_str)),
+                Text(sanitize_terminal_text(" ".join(flags) or "-")),
             )
     turns_panel = Panel(turns_table, title=f"Recent Turns (last {max_rows})", border_style="white")
 
@@ -140,10 +152,13 @@ def render_live_dashboard(
         latest = flagged[-1]
         codes = ", ".join(c.value for c in latest.root_causes)
         alert_body = Text()
-        alert_body.append(f"Turn #{latest.seq_num} [{codes}]: ", style="bold yellow")
-        alert_body.append(f"{latest.summary}\n")
+        alert_body.append(
+            f"Turn #{latest.seq_num} [{sanitize_terminal_text(codes)}]: ",
+            style="bold yellow",
+        )
+        alert_body.append(f"{sanitize_terminal_text(latest.summary)}\n")
         alert_body.append("Fix: ", style="bold green")
-        alert_body.append(latest.recommendation)
+        alert_body.append(sanitize_terminal_text(latest.recommendation))
         alert_panel = Panel(alert_body, title="Latest Root-Cause Alert", border_style="yellow")
     else:
         alert_panel = Panel(

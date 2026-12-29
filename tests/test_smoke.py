@@ -9,7 +9,7 @@ runner = CliRunner()
 
 
 def test_import_and_version() -> None:
-    assert kvseam.__version__ == "1.0.0"
+    assert kvseam.__version__ == "1.1.0"
 
 
 def test_cli_version() -> None:

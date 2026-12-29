@@ -22,7 +22,7 @@ Nunca se publican cifras inventadas, extrapoladas ni no reproducibles.
 ## Reproducción sin GPU (mock determinista)
 
 ```bash
-python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
+uv run python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
 ```
 
 Genera `scenarios.sqlite`, `results.json` (con metadatos de entorno, comando exacto y provenance) y `xray.html`.
@@ -30,7 +30,7 @@ Genera `scenarios.sqlite`, `results.json` (con metadatos de entorno, comando exa
 ## Reproducción contra runtime local real (Ollama / `llama-server` / vLLM)
 
 ```bash
-python benchmarks/run_scenarios.py \
+uv run python benchmarks/run_scenarios.py \
   --mode upstream \
   --upstream http://127.0.0.1:11434 \
   --model llama3.1:8b \
@@ -41,7 +41,7 @@ python benchmarks/run_scenarios.py \
 Para `llama-server` o `vLLM` (API compatible OpenAI):
 
 ```bash
-python benchmarks/run_scenarios.py \
+uv run python benchmarks/run_scenarios.py \
   --mode upstream \
   --upstream http://127.0.0.1:8080 \
   --model <tu-modelo> \

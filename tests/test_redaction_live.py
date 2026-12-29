@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from kvseam.analyzer import analyze_session, diff_turns, simulate_what_if
 from kvseam.models import (
     CacheTelemetry,
     CapturedTurn,
+    NormalizedPayload,
     ProviderFormat,
     RootCauseCode,
     TokenCountMode,
@@ -28,8 +30,8 @@ from kvseam.models import (
     redact_normalized_payload,
 )
 from kvseam.proxy import ProxyConfig, create_proxy_app
-from kvseam.report import render_live_dashboard, write_xray_report
-from kvseam.store import SessionStore, load_jsonl
+from kvseam.report import render_live_dashboard, sanitize_terminal_text, write_xray_report
+from kvseam.store import SessionStore, load_jsonl, read_turns_readonly
 
 runner = CliRunner()
 
@@ -489,3 +491,360 @@ def test_cli_watch_once_and_non_tty_live_fallback(
     assert res_live_fallback.exit_code == 0
     assert ran_server is True
     assert "falling back to line logs" in res_live_fallback.output
+
+
+def test_sanitize_terminal_text_and_live_dashboard_escaping() -> None:
+    raw = (
+        "line1\r\n"
+        "\x1b[31mRED\x1b[0m\t"
+        "\x9b1mC1\x9b0m "
+        "\x1b]8;;https://evil.test\x07click\x1b]8;;\x1b\\ "
+        "\x9d0;title\x07 "
+        "\x1bPdcs\x1b\\ "
+        "\x1b_apc\x1b\\ "
+        "\x1b^pm\x1b\\ "
+        "fake\rspoof\x00\x07\x7f"
+    )
+    cleaned = sanitize_terminal_text(raw)
+    assert cleaned == "line1\nRED\tC1 click     fakespoof"
+
+    evil_model = "\x1b]52;c;ZGF0YQ==\x07\x1b[31m[bold red]evil[/bold red]\rspoof"
+    evil_session = "sess-\x1b[32m[red]boom[/red]\r\n"
+    evil_target = "http://mock\x1b]0;t\x07[underline]x[/underline]"
+    turn = CapturedTurn(
+        turn_id="t-esc",
+        session_id=evil_session,
+        seq_num=1,
+        timestamp_utc="2026-12-27T00:00:01+00:00",
+        provider=ProviderFormat.OPENAI_CHAT,
+        endpoint="/v1/chat/completions",
+        model=evil_model,
+        ttft_ms=5.0,
+        total_latency_ms=10.0,
+        status_code=200,
+        streamed=True,
+        request_raw_json="{}",
+        normalized_payload=None,
+        telemetry=CacheTelemetry(
+            prompt_tokens=10,
+            cached_tokens=0,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        ),
+        proxy_error="err-\x1b[31m[bold]x[/bold]\rbad",
+    )
+    console = Console(width=140, record=True)
+    console.print(
+        render_live_dashboard(
+            [turn],
+            session_id=evil_session,
+            target_label=evil_target,
+        )
+    )
+    out = console.export_text()
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in out
+    # Rich Text cells must preserve bracket text WITHOUT literal backslashes.
+    assert "[bold red]evil[/bold red]" in out
+    assert "\\[bold red]" not in out
+    assert "[red]boom[/red]" in out
+    assert "[underline]x[/underline]" in out
+
+
+def test_watch_readonly_wal_chmod444_and_corrupt_db(tmp_path: Path) -> None:
+    # 1. Active writable WAL DB: mode=ro reads newly committed WAL turns live.
+    live_db = tmp_path / "live.sqlite"
+    with SessionStore(live_db) as store:
+        raw = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "one"}]})
+        norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+        store.record_turn(
+            CapturedTurn(
+                turn_id="lw-1",
+                session_id="live-s",
+                seq_num=1,
+                timestamp_utc="2026-12-27T00:00:01+00:00",
+                provider=ProviderFormat.OPENAI_CHAT,
+                endpoint="/v1/chat/completions",
+                model="gpt-4o",
+                ttft_ms=5.0,
+                total_latency_ms=10.0,
+                status_code=200,
+                streamed=False,
+                request_raw_json=raw,
+                normalized_payload=norm,
+                telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=0),
+            )
+        )
+        sid, turns_1 = read_turns_readonly(live_db)
+        assert sid == "live-s"
+        assert len(turns_1) == 1
+
+        store.record_turn(
+            CapturedTurn(
+                turn_id="lw-2",
+                session_id="live-s",
+                seq_num=2,
+                timestamp_utc="2026-12-27T00:00:02+00:00",
+                provider=ProviderFormat.OPENAI_CHAT,
+                endpoint="/v1/chat/completions",
+                model="gpt-4o",
+                ttft_ms=6.0,
+                total_latency_ms=11.0,
+                status_code=200,
+                streamed=False,
+                request_raw_json=raw,
+                normalized_payload=norm,
+                telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=16),
+            )
+        )
+        _, turns_2 = read_turns_readonly(live_db)
+        assert len(turns_2) == 2
+
+    # 2. chmod 444 DB inside read-only dir (POSIX) -> watch --once still succeeds cleanly.
+    if os.name == "posix":
+        ro_dir = tmp_path / "ro_dir"
+        ro_dir.mkdir()
+        ro_db = ro_dir / "locked.sqlite"
+        with SessionStore(ro_db) as store:
+            raw = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "ro"}]})
+            norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+            store.record_turn(
+                CapturedTurn(
+                    turn_id="ro-1",
+                    session_id="ro-sess",
+                    seq_num=1,
+                    timestamp_utc="2026-12-27T00:00:01+00:00",
+                    provider=ProviderFormat.OPENAI_CHAT,
+                    endpoint="/v1/chat/completions",
+                    model="gpt-4o",
+                    ttft_ms=5.0,
+                    total_latency_ms=10.0,
+                    status_code=200,
+                    streamed=False,
+                    request_raw_json=raw,
+                    normalized_payload=norm,
+                    telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=0),
+                )
+            )
+        os.chmod(ro_db, 0o444)
+        os.chmod(ro_dir, 0o555)
+        try:
+            res_ro = runner.invoke(cli_main.app, ["watch", str(ro_db), "--once"])
+            assert res_ro.exit_code == 0
+            assert "kvseam live dashboard" in res_ro.output
+            assert "gpt-4o" in res_ro.output
+        finally:
+            os.chmod(ro_dir, 0o755)
+            os.chmod(ro_db, 0o644)
+
+    # 3. Corrupt SQLite file -> exit code 1 with clean message and no traceback.
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"this is definitely not a sqlite database" * 10)
+    res_corrupt = runner.invoke(cli_main.app, ["watch", str(corrupt_db), "--once"])
+    assert res_corrupt.exit_code == 1
+    assert "Cannot read SQLite database" in res_corrupt.output
+    assert "Traceback" not in res_corrupt.output
+
+
+def test_live_dashboard_skips_simulation_and_initial_panel_reflects_surgical_heal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import kvseam.report.live as live_mod
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("simulate_what_if must not run when include_simulation=False")
+
+    monkeypatch.setattr(live_mod, "simulate_what_if", _boom)
+    render_live_dashboard((), session_id="s", target_label="t", include_simulation=False)
+
+    # Initial live panel must show HEAL when --pin-cache-key is set even without --heal.
+    captured_initial: list[Any] = []
+
+    class _FakeLive:
+        def __init__(self, initial: Any, **_kwargs: Any) -> None:
+            captured_initial.append(initial)
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def update(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(cli_main, "Live", _FakeLive)
+    monkeypatch.setattr(cli_main.uvicorn, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    cli_main.proxy_cmd(
+        upstream="http://127.0.0.1:9",
+        host="127.0.0.1",
+        port=8787,
+        db=tmp_path / "live_pin.sqlite",
+        session=None,
+        heal=False,
+        heal_volatile_system=False,
+        pin_cache_key="stable-lane",
+        redact=False,
+        live=True,
+    )
+    assert len(captured_initial) == 1
+    c = Console(width=120, record=True)
+    c.print(captured_initial[0])
+    assert "HEAL" in c.export_text()
+
+
+@pytest.mark.asyncio
+async def test_proxy_redact_sanitizes_upstream_all_query_params_and_runtime_options(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "redact_strict.sqlite"
+    jsonl_path = tmp_path / "redact_strict.jsonl"
+    upstream_app, _ = create_mock_upstream(block_size=16)
+    store = SessionStore(db_path)
+
+    secret_upstream = (
+        "https://UPSTREAM_USER_SECRET:UPSTREAM_PASS_SECRET@mock-upstream"
+        "?api_key=UPSTREAM_APIKEY_SECRET&tenant=UPSTREAM_TENANT_SECRET"
+    )
+    config = ProxyConfig(
+        upstream_url=secret_upstream,
+        db_path=db_path,
+        session_id="redact-strict",
+        redact=True,
+    )
+    proxy_app = create_proxy_app(
+        config,
+        store=store,
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    query_secrets = {
+        "password": "VAL_PASSWORD_1",
+        "passwd": "VAL_PASSWD_2",
+        "jwt": "VAL_JWT_3",
+        "bearer": "VAL_BEARER_4",
+        "authorization": "VAL_AUTHZ_5",
+        "sig": "VAL_SIG_6",
+        "signature": "VAL_SIGNATURE_7",
+        "x-api-key": "VAL_XAPIKEY_8",
+        "client_secret": "VAL_CSECRET_9",
+        "session": "VAL_SESSION_10",
+        "tenant": "VAL_CUSTOM_TENANT_11",
+        "email": "user_secret@example.com",
+    }
+    qs = "&".join(f"{k}={v}" for k, v in query_secrets.items())
+
+    payload = {
+        "model": "gpt-4o",
+        "prompt_cache_key": "RUNTIME_SECRET_CACHE_KEY",
+        "prompt_cache_retention": "24h",
+        "prompt_cache_options": {"namespace": "RUNTIME_SECRET_NAMESPACE"},
+        "tool_choice": {"type": "function", "function": {"name": "SECRET_FORCED_TOOL"}},
+        "cache_prompt": True,
+        "id_slot": 3,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app),
+        base_url="http://kvseam-proxy",
+    ) as client:
+        resp = await client.post(f"/v1/chat/completions?{qs}", json=payload)
+        assert resp.status_code == 200
+
+    sess = store.get_session("redact-strict")
+    assert sess is not None
+    assert sess.upstream_url == "https://mock-upstream?api_key=REDACTED&tenant=REDACTED"
+
+    turns = store.list_turns("redact-strict")
+    assert len(turns) == 1
+    turn = turns[0]
+    for param_name in query_secrets:
+        assert f"{param_name}=REDACTED" in turn.endpoint
+
+    assert turn.normalized_payload is not None
+    opts = dict(turn.normalized_payload.runtime_options)
+    assert opts["cache_prompt"] == "true"
+    assert opts["id_slot"] == "3"
+    assert opts["prompt_cache_retention"] == '"24h"'
+    assert opts["prompt_cache_key"].startswith("sha256:")
+    assert opts["prompt_cache_options"].startswith("sha256:")
+    assert opts["tool_choice"].startswith("sha256:")
+
+    store.export_jsonl(jsonl_path, session_id="redact-strict")
+    store.close()
+
+    forbidden_bytes = [
+        b"UPSTREAM_USER_SECRET",
+        b"UPSTREAM_PASS_SECRET",
+        b"UPSTREAM_APIKEY_SECRET",
+        b"UPSTREAM_TENANT_SECRET",
+        b"RUNTIME_SECRET_CACHE_KEY",
+        b"RUNTIME_SECRET_NAMESPACE",
+        b"SECRET_FORCED_TOOL",
+        *[v.encode("ascii") for v in query_secrets.values()],
+    ]
+    candidates = [db_path, jsonl_path]
+    wal_path = Path(f"{db_path}-wal")
+    if wal_path.exists():
+        candidates.append(wal_path)
+    for file_path in candidates:
+        raw = file_path.read_bytes()
+        for needle in forbidden_bytes:
+            assert needle not in raw, f"Leaked {needle!r} in {file_path}"
+
+
+def test_redact_runtime_options_allowlist_and_unsafe_values() -> None:
+    sample = NormalizedPayload(
+        provider=ProviderFormat.UNKNOWN,
+        model="m",
+        system_blocks=(),
+        tools=(),
+        messages=(),
+        raw_prefix_bytes=b"",
+        prefix_hash="0" * 64,
+        runtime_options=(
+            ("options.num_ctx", "8192"),
+            ("options.num_gpu", "1"),
+            ("cache_prompt", "true"),
+            ("id_slot", "2"),
+            ("speed", '"fast"'),
+            ("effort", '"high"'),
+            ("prompt_cache_retention", '"24h"'),
+            # Allowlisted keys stuffed with non-scalar or freeform values must be hashed.
+            ("speed", '{"secret":"FREEFORM_SPEED"}'),
+            ("effort", '"freeform secret with spaces"'),
+            ("options.num_ctx", '"not-an-int"'),
+            ("cache_prompt", "1"),
+            # Non-allowlisted keys must always be hashed.
+            ("thinking", '{"type":"enabled","budget":2048}'),
+            ("keep_alive", '"SECRET_KEEP_ALIVE"'),
+            ("tool_config", '{"allowed":"SECRET_TOOL_CFG"}'),
+        ),
+    )
+    redacted = redact_normalized_payload(sample)
+    opts = list(redacted.runtime_options)
+    by_key_vals: dict[str, list[str]] = {}
+    for k, v in opts:
+        by_key_vals.setdefault(k, []).append(v)
+
+    assert by_key_vals["options.num_gpu"] == ["1"]
+    assert by_key_vals["id_slot"] == ["2"]
+    assert by_key_vals["prompt_cache_retention"] == ['"24h"']
+    assert by_key_vals["options.num_ctx"][0] == "8192"
+    assert by_key_vals["options.num_ctx"][1].startswith("sha256:")
+    assert by_key_vals["cache_prompt"][0] == "true"
+    assert by_key_vals["cache_prompt"][1].startswith("sha256:")
+    assert by_key_vals["speed"][0] == '"fast"'
+    assert by_key_vals["speed"][1].startswith("sha256:")
+    assert by_key_vals["effort"][0] == '"high"'
+    assert by_key_vals["effort"][1].startswith("sha256:")
+    assert by_key_vals["thinking"][0].startswith("sha256:")
+    assert by_key_vals["keep_alive"][0].startswith("sha256:")
+    assert by_key_vals["tool_config"][0].startswith("sha256:")
+    for _, v in opts:
+        assert "FREEFORM_SPEED" not in v
+        assert "freeform secret" not in v
+        assert "SECRET_KEEP_ALIVE" not in v
+        assert "SECRET_TOOL_CFG" not in v

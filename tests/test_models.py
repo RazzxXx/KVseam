@@ -757,3 +757,39 @@ def test_gemini_parser_telemetry_sse_and_2026_contracts() -> None:
         ("system[0]", "1h"),
     ]
     assert anth_bp.uncached_trailing_tool_results == 2
+
+
+def test_sse_accumulator_caps_buffer_at_1_mib_and_recovers() -> None:
+    max_bytes = 1024 * 1024
+    acc_single = SSETelemetryAccumulator(ProviderFormat.OPENAI_CHAT)
+    huge_line = b"data: " + (b"x" * (max_bytes + 50_000))
+    assert not acc_single.feed(huge_line)
+    assert acc_single.buffer_overflowed is True
+    assert len(acc_single._buffer.encode("utf-8")) <= max_bytes
+    assert not acc_single.feed(b"more-tail-without-newline\n")
+    assert acc_single.feed(
+        b'data: {"choices":[{"delta":{"content":"ok"}}],'
+        b'"usage":{"prompt_tokens":42,"completion_tokens":3,'
+        b'"prompt_tokens_details":{"cached_tokens":32}}}\n\n'
+    )
+    tel_single = acc_single.finalize()
+    assert tel_single is not None
+    assert tel_single.prompt_tokens == 42
+    assert tel_single.cached_tokens == 32
+    assert tel_single.completion_tokens == 3
+
+    acc_chunked = SSETelemetryAccumulator(ProviderFormat.OPENAI_CHAT)
+    chunk = b"y" * (128 * 1024)
+    for _ in range(12):
+        assert not acc_chunked.feed(chunk)
+        assert len(acc_chunked._buffer.encode("utf-8")) <= max_bytes
+    assert acc_chunked.buffer_overflowed is True
+    acc_chunked.feed(b"\n")
+    assert acc_chunked.feed(
+        b'data: {"choices":[{"delta":{"content":"recovered"}}],'
+        b'"usage":{"prompt_tokens":64,"completion_tokens":4}}\n\n'
+    )
+    tel_chunked = acc_chunked.finalize()
+    assert tel_chunked is not None
+    assert tel_chunked.prompt_tokens == 64
+    assert tel_chunked.completion_tokens == 4

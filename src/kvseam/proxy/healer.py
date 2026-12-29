@@ -8,12 +8,48 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from kvseam.models import ProviderFormat, strip_volatile_patterns, wire_json
+from kvseam.models import ProviderFormat, wire_json
 
 _SUPPORTED_ENDPOINTS = ("/chat/completions", "/responses", "/messages", "/api/chat")
 _OPENAI_CACHE_KEY_ENDPOINTS = ("/chat/completions", "/responses")
-_VOLATILE_HEADER_RE = re.compile(
-    r"(?i)(?:current\s+time|request\s+timestamp|timestamp|date|request[_-]?id|trace[_-]?id|session[_-]?id)\s*[:=]"
+_VOLATILE_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?i)(\b(?:current\s+time|request\s+timestamp|timestamp|current\s+date|date)"
+            r"\s*[:=]\s*['\"]?)"
+            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+            r"(['\"]?)"
+        ),
+        r"\1<TIMESTAMP>\2",
+    ),
+    (
+        re.compile(
+            r"(?i)(\b(?:current\s+time|request\s+timestamp|timestamp)"
+            r"\s*[:=]\s*['\"]?)1\d{9}(?:\d{3})?(['\"]?)"
+        ),
+        r"\1<UNIX_TS>\2",
+    ),
+    (
+        re.compile(
+            r"(?i)(\b(?:current\s+time|request\s+timestamp|timestamp|current\s+date|date)"
+            r"\s*[:=]\s*['\"]?)\d{4}-\d{2}-\d{2}(['\"]?)"
+        ),
+        r"\1<DATE>\2",
+    ),
+    (
+        re.compile(
+            r"(?i)(\b(?:current\s+time|request\s+timestamp|timestamp)"
+            r"\s*[:=]\s*['\"]?)\d{2}:\d{2}:\d{2}(?:\.\d+)?(['\"]?)"
+        ),
+        r"\1<TIME>\2",
+    ),
+    (
+        re.compile(
+            r"(?i)(\b(?:request|trace|session|run)(?:[_-]|\s+)id\s*[:=]\s*['\"]?)"
+            r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(['\"]?)"
+        ),
+        r"\1<ID>\2",
+    ),
 )
 
 
@@ -57,18 +93,10 @@ def _is_supported_endpoint(endpoint: str) -> bool:
 def _stabilize_volatile_text(text: str) -> tuple[str, bool]:
     if not text:
         return text, False
-    lines = text.splitlines(keepends=True)
-    changed = False
-    out_lines: list[str] = []
-    for line in lines:
-        if _VOLATILE_HEADER_RE.search(line):
-            cleaned, kinds = strip_volatile_patterns(line)
-            if kinds and cleaned != line:
-                out_lines.append(cleaned)
-                changed = True
-                continue
-        out_lines.append(line)
-    return ("".join(out_lines), changed)
+    updated = text
+    for pattern, replacement in _VOLATILE_LABEL_PATTERNS:
+        updated = pattern.sub(replacement, updated)
+    return updated, updated != text
 
 
 def _apply_volatile_system_heal(data: dict[str, Any]) -> bool:
@@ -162,6 +190,7 @@ def heal_request_body(
     *,
     endpoint: str = "",
     provider: ProviderFormat | None = None,
+    heal_tools: bool = True,
     heal_volatile_system: bool = False,
     pin_cache_key: str | None = None,
 ) -> HealResult:
@@ -198,7 +227,7 @@ def heal_request_body(
         [copy.deepcopy(t) for t in raw_tools] if isinstance(raw_tools, list) and raw_tools else None
     )
 
-    if tools is not None:
+    if heal_tools and tools is not None:
         # 1. Canonicalize JSON Schema key order ONLY inside parameters / input_schema.
         schema_canon_count = 0
         for tool in tools:

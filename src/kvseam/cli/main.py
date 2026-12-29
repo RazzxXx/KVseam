@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -16,11 +17,14 @@ import typer
 import uvicorn
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from kvseam import __version__
 from kvseam.analyzer import (
+    SimulationReport,
     analyze_session,
     audit_claude_transcripts,
     diff_turns,
@@ -33,14 +37,17 @@ from kvseam.proxy import (
     create_proxy_app,
     run_doctor_probe,
     run_wrapped_command,
+    sanitize_upstream_url,
+    validate_upstream_url,
 )
 from kvseam.report import (
     generate_demo_report,
     render_gate_markdown,
     render_live_dashboard,
+    sanitize_terminal_text,
     write_xray_report,
 )
-from kvseam.store import SessionStore
+from kvseam.store import read_turns_readonly
 
 app = typer.Typer(
     name="kvseam",
@@ -69,9 +76,13 @@ def main(
     """KVSeam CLI entrypoint."""
 
 
+def _safe_markup(value: str) -> str:
+    return rich_escape(sanitize_terminal_text(value))
+
+
 def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
     """Render a concise startup banner showing proxy endpoints and usage hints."""
-    local_base = f"http://{config.host}:{config.port}"
+    local_base = f"http://{_safe_markup(config.host)}:{config.port}"
     heal_parts: list[str] = []
     if config.heal:
         heal_parts.append("enabled")
@@ -81,11 +92,14 @@ def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
         heal_parts.append("pin-cache-key")
     heal_line = f"[green]{', '.join(heal_parts)}[/green]" if heal_parts else "disabled"
     redact_line = "[yellow]enabled[/yellow]" if config.redact else "disabled"
+    safe_upstream = _safe_markup(
+        sanitize_upstream_url(config.upstream_url, redact_all_query=config.redact)
+    )
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
-        f"[bold]Upstream:[/bold]     {config.upstream_url}\n"
-        f"[bold]SQLite DB:[/bold]    {config.db_path}\n"
-        f"[bold]Session ID:[/bold]   {config.session_id}\n"
+        f"[bold]Upstream:[/bold]     {safe_upstream}\n"
+        f"[bold]SQLite DB:[/bold]    {_safe_markup(str(config.db_path))}\n"
+        f"[bold]Session ID:[/bold]   {_safe_markup(config.session_id)}\n"
         f"[bold]Auto-Heal:[/bold]    {heal_line}\n"
         f"[bold]Redact Mode:[/bold]  {redact_line}\n\n"
         f"[dim]Point your client at KVSeam:[/dim]\n"
@@ -104,10 +118,16 @@ def render_turn_summary(turn: CapturedTurn, console: Console) -> None:
     ratio = tel.cache_hit_ratio
     metric_tag = f"{ratio * 100:.0f}%" if ratio is not None else tel.token_count_mode.value
     mode_tag = "sse" if turn.streamed else "json"
-    model_str = turn.model or "-"
-    heal_tag = f" [green][healed:{','.join(turn.heal_actions)}][/green]" if turn.healed else ""
+    model_str = _safe_markup(turn.model or "-")
+    heal_tag = (
+        f" [green][healed:{_safe_markup(','.join(turn.heal_actions))}][/green]"
+        if turn.healed
+        else ""
+    )
     redact_tag = " [yellow][redacted][/yellow]" if turn.redacted else ""
-    err_suffix = f" [yellow]fail-open({turn.proxy_error})[/yellow]" if turn.proxy_error else ""
+    err_suffix = (
+        f" [yellow]fail-open({_safe_markup(turn.proxy_error)})[/yellow]" if turn.proxy_error else ""
+    )
     console.print(
         f"[bold]#{turn.seq_num}[/bold] [{turn.status_code}] {turn.provider.value} "
         f"{model_str} ({mode_tag}) ttft={ttft_str} total={turn.total_latency_ms:.1f}ms "
@@ -179,25 +199,67 @@ def proxy_cmd(
     session_id = session or f"sess-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     console = Console()
     use_live = live and sys.stdout.isatty()
+    any_heal = heal or heal_volatile_system or bool(pin_cache_key)
+    safe_upstream = sanitize_upstream_url(upstream, redact_all_query=redact)
     captured_lock = threading.Lock()
     captured_turns: list[CapturedTurn] = []
     live_ctx: Live | None = None
+    last_render_mono = 0.0
+    last_sim_mono = 0.0
+    cached_sim: SimulationReport | None = None
+    pending_timer: threading.Timer | None = None
+    min_render_interval = 0.25
+    min_sim_interval = 2.0
+
+    def _flush_live_dashboard() -> None:
+        nonlocal last_render_mono, last_sim_mono, cached_sim, pending_timer
+        if not use_live or live_ctx is None:
+            return
+        with captured_lock:
+            pending_timer = None
+            snapshot = list(captured_turns)
+            now = time.monotonic()
+            need_sim = cached_sim is None or (now - last_sim_mono) >= min_sim_interval
+            sim_to_use = cached_sim
+            last_render_mono = now
+        if need_sim:
+            sim_to_use = simulate_what_if(snapshot, session_id=session_id)
+            with captured_lock:
+                cached_sim = sim_to_use
+                last_sim_mono = time.monotonic()
+        live_ctx.update(
+            render_live_dashboard(
+                snapshot,
+                session_id=session_id,
+                target_label=f"{safe_upstream} -> {db}",
+                heal=any_heal,
+                redact=redact,
+                include_simulation=False,
+                simulation=sim_to_use,
+            ),
+            refresh=True,
+        )
 
     def _on_turn(turn: CapturedTurn) -> None:
+        nonlocal pending_timer
         if use_live and live_ctx is not None:
+            should_flush = False
             with captured_lock:
                 captured_turns.append(turn)
-                snapshot = list(captured_turns)
-            live_ctx.update(
-                render_live_dashboard(
-                    snapshot,
-                    session_id=session_id,
-                    target_label=f"{upstream} -> {db}",
-                    heal=heal or heal_volatile_system or bool(pin_cache_key),
-                    redact=redact,
-                ),
-                refresh=True,
-            )
+                now = time.monotonic()
+                if len(captured_turns) == 1 or (now - last_render_mono) >= min_render_interval:
+                    if pending_timer is not None:
+                        pending_timer.cancel()
+                        pending_timer = None
+                    should_flush = True
+                elif pending_timer is None:
+                    delay = max(0.05, min_render_interval - (now - last_render_mono))
+                    timer = threading.Timer(delay, _flush_live_dashboard)
+                    timer.daemon = True
+                    pending_timer = timer
+                    timer.start()
+            if should_flush:
+                _flush_live_dashboard()
             return
         render_turn_summary(turn, console)
 
@@ -213,18 +275,30 @@ def proxy_cmd(
         heal_volatile_system=heal_volatile_system,
         pin_cache_key=pin_cache_key,
     )
-    proxy_app = create_proxy_app(config)
+    try:
+        proxy_app = create_proxy_app(config)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     if use_live:
         initial = render_live_dashboard(
             (),
             session_id=session_id,
-            target_label=f"{upstream} -> {db}",
-            heal=heal,
+            target_label=f"{safe_upstream} -> {db}",
+            heal=any_heal,
             redact=redact,
+            include_simulation=False,
         )
         with Live(initial, console=console, refresh_per_second=4, screen=False) as active_live:
             live_ctx = active_live
-            uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+            try:
+                uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+            finally:
+                live_ctx = None
+                with captured_lock:
+                    if pending_timer is not None:
+                        pending_timer.cancel()
+                        pending_timer = None
         return
     if live and not sys.stdout.isatty():
         console.print("[dim]--live requested on non-TTY stdout; falling back to line logs.[/dim]")
@@ -278,9 +352,11 @@ def analyze_cmd(
         str(analysis.backend_prompt_tokens) if analysis.backend_prompt_tokens is not None else "-"
     )
     summary_body = (
-        f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
-        f"[bold]Prefix Reuse Rate:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}{est_note}\n"
-        f"[bold]Backend Hit Rate:[/bold]  {_fmt_pct(analysis.backend_cache_hit_rate)} "
+        f"[bold]Session:[/bold]           {_safe_markup(analysis.session_id)} "
+        f"({analysis.turn_count} turns)\n"
+        f"[bold]Theoretical Prefix Overlap:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}"
+        f"{est_note}\n"
+        f"[bold]Backend Cache Hit Rate:[/bold]     {_fmt_pct(analysis.backend_cache_hit_rate)} "
         f"(cached={cached_val} / prompt={prompt_val})\n"
         f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "
         f"{analysis.total_evicted_tokens} tok (backend) | "
@@ -333,10 +409,11 @@ def diff_cmd(
     est_tag = "estimated" if al.is_estimated else al.token_count_mode.value
     causes = ", ".join(c.value for c in report.root_causes)
     body = (
-        f"[bold]Session:[/bold]       {resolved_session} (#{seq_a} -> #{seq_b})\n"
-        f"[bold]Root Causes:[/bold]   {causes}\n"
-        f"[bold]Section/Field:[/bold] {al.culprit_section or '-'} / {report.culprit_field or '-'}\n"
-        f"[bold]JSONPath:[/bold]      {report.json_path or '-'}\n"
+        f"[bold]Session:[/bold]       {_safe_markup(resolved_session)} (#{seq_a} -> #{seq_b})\n"
+        f"[bold]Root Causes:[/bold]   {_safe_markup(causes)}\n"
+        f"[bold]Section/Field:[/bold] {_safe_markup(al.culprit_section or '-')} / "
+        f"{_safe_markup(report.culprit_field or '-')}\n"
+        f"[bold]JSONPath:[/bold]      {_safe_markup(report.json_path or '-')}\n"
         f"[bold]Boundary:[/bold]      byte={al.first_divergent_byte} "
         f"token={al.first_divergent_token} block={al.first_divergent_block} "
         f"(size={al.block_size}, {est_tag})\n"
@@ -344,13 +421,13 @@ def diff_cmd(
         f"invalidated={al.invalidated_blocks} total={al.total_blocks} "
         f"wasted={al.wasted_recompute_tokens} tok (prefix) | "
         f"evicted={report.evicted_tokens} tok (backend)\n"
-        f"[bold]Summary:[/bold]       {report.summary}\n"
-        f"[bold]Fix:[/bold]           {report.recommendation}"
+        f"[bold]Summary:[/bold]       {_safe_markup(report.summary)}\n"
+        f"[bold]Fix:[/bold]           {_safe_markup(report.recommendation)}"
     )
     if report.diff_snippet_before is not None or report.diff_snippet_after is not None:
         body += (
-            f"\n\n[red]- Before:[/red] {report.diff_snippet_before or ''}\n"
-            f"[green]+ After:[/green]  {report.diff_snippet_after or ''}"
+            f"\n\n[red]- Before:[/red] {_safe_markup(report.diff_snippet_before or '')}\n"
+            f"[green]+ After:[/green]  {_safe_markup(report.diff_snippet_after or '')}"
         )
     console.print(Panel(body, title=f"kvseam diff #{seq_a} -> #{seq_b}", border_style="yellow"))
 
@@ -407,10 +484,12 @@ def simulate_cmd(
         else "-"
     )
     header = (
-        f"[bold]Baseline Reuse:[/bold]  {_fmt_pct(sim.baseline_prefix_reuse_rate)} "
+        f"[bold]Theoretical Overlap (Baseline):[/bold]  "
+        f"{_fmt_pct(sim.baseline_prefix_reuse_rate)} "
         f"(wasted={sim.baseline_wasted_tokens} tok, "
         f"{sim.baseline_invalidated_blocks} blk){est_note}\n"
-        f"[bold]Simulated Reuse:[/bold] {_fmt_pct(sim.simulated_prefix_reuse_rate)} "
+        f"[bold]Theoretical Overlap (Simulated):[/bold] "
+        f"{_fmt_pct(sim.simulated_prefix_reuse_rate)} "
         f"(wasted={sim.simulated_wasted_tokens} tok, "
         f"{sim.simulated_invalidated_blocks} blk)\n"
         f"[bold]Rescued:[/bold]         [green]{sim.tokens_rescued} tokens / "
@@ -440,8 +519,21 @@ def gate_cmd(
     source: Annotated[Path, typer.Argument(help="SQLite database or JSONL trace file.")],
     min_prefix_reuse: Annotated[
         float,
-        typer.Option("--min-prefix-reuse", help="Minimum acceptable prefix reuse rate (0..1)."),
+        typer.Option(
+            "--min-prefix-reuse",
+            help="Minimum acceptable theoretical prefix overlap rate (0..1).",
+        ),
     ] = 0.85,
+    min_backend_hit_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--min-backend-hit-rate",
+            help=(
+                "Optional minimum backend-reported cache hit rate (0..1). "
+                "Fails explicitly if backend cache telemetry is missing."
+            ),
+        ),
+    ] = None,
     max_tool_drift: Annotated[
         int | None,
         typer.Option(
@@ -518,9 +610,21 @@ def gate_cmd(
 
     if analysis.prefix_reuse_rate < min_prefix_reuse:
         failures.append(
-            f"prefix_reuse_rate {_fmt_pct(analysis.prefix_reuse_rate)} < "
+            f"theoretical_prefix_overlap {_fmt_pct(analysis.prefix_reuse_rate)} < "
             f"threshold {_fmt_pct(min_prefix_reuse)}"
         )
+
+    if min_backend_hit_rate is not None:
+        if analysis.backend_cache_hit_rate is None:
+            failures.append(
+                f"backend_cache_hit_rate unavailable: trace lacks backend cache telemetry "
+                f"(required >= {_fmt_pct(min_backend_hit_rate)})"
+            )
+        elif analysis.backend_cache_hit_rate < min_backend_hit_rate:
+            failures.append(
+                f"backend_cache_hit_rate {_fmt_pct(analysis.backend_cache_hit_rate)} < "
+                f"threshold {_fmt_pct(min_backend_hit_rate)}"
+            )
 
     tool_causes = {RootCauseCode.TOOL_ORDER_DRIFT, RootCauseCode.TOOL_SCHEMA_MUTATION}
     tool_drift_turns = [
@@ -547,6 +651,7 @@ def gate_cmd(
             passed=passed,
             failures=failures,
             min_prefix_reuse=min_prefix_reuse,
+            min_backend_hit_rate=min_backend_hit_rate,
             max_tool_drift=max_tool_drift,
         )
         if markdown_out is not None:
@@ -567,21 +672,38 @@ def gate_cmd(
                     err=True,
                 )
 
+    if analysis.total_evicted_tokens > 0 and not fail_on_break:
+        console.print(
+            f"[yellow]Warning:[/yellow] {analysis.total_evicted_tokens} backend-evicted token(s) "
+            "detected (pass --fail-on-break to fail on evictions)."
+        )
+
+    ratios_summary = (
+        f"theoretical_prefix_overlap={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"backend_cache_hit_rate={_fmt_pct(analysis.backend_cache_hit_rate)}"
+    )
+
     if failures:
-        console.print("[bold red]GATE FAILED[/bold red]")
+        console.print(f"[bold red]GATE FAILED[/bold red] ({ratios_summary})")
         for msg in failures:
-            console.print(f"  - {msg}")
+            console.print(f"  - {_safe_markup(msg)}")
         culprits = [
             rep for rep in analysis.turn_reports if rep.root_causes != (RootCauseCode.NONE,)
         ]
         for rep in culprits:
             codes = ", ".join(c.value for c in rep.root_causes)
-            console.print(f"  turn #{rep.seq_num}: [{codes}] {rep.summary}")
+            console.print(
+                Text(
+                    f"  turn #{rep.seq_num}: [{sanitize_terminal_text(codes)}] "
+                    f"{sanitize_terminal_text(rep.summary)}"
+                )
+            )
         raise typer.Exit(code=1)
 
     console.print(
         f"[bold green]GATE PASSED[/bold green] "
-        f"(session={analysis.session_id}, prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"(session={_safe_markup(analysis.session_id)}, "
+        f"{ratios_summary}, "
         f"tool_drift={len(tool_drift_turns)})"
     )
 
@@ -702,6 +824,11 @@ def wrap_cmd(
         heal_volatile_system=heal_volatile_system,
         pin_cache_key=pin_cache_key,
     )
+    try:
+        validate_upstream_url(upstream)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     rc = run_wrapped_command(command, config)
     if captured_count > 0:
         console.print(
@@ -782,16 +909,7 @@ def doctor_cmd(
 
 
 def _read_watch_snapshot(db_path: Path, session: str | None) -> tuple[str, list[CapturedTurn]]:
-    if not db_path.exists():
-        return (session or "waiting"), []
-    with SessionStore(db_path) as store:
-        if session is not None:
-            return session, store.list_turns(session)
-        sessions = store.list_sessions()
-        if not sessions:
-            return "waiting", []
-        resolved = sessions[-1].session_id
-        return resolved, store.list_turns(resolved)
+    return read_turns_readonly(db_path, session)
 
 
 @app.command("watch")
@@ -818,7 +936,11 @@ def watch_cmd(
     """Watch a live SQLite WAL session database from a second terminal."""
     console = Console()
     poll_interval = max(0.1, interval)
-    resolved_session, turns = _read_watch_snapshot(db_path, session)
+    try:
+        resolved_session, turns = _read_watch_snapshot(db_path, session)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        typer.echo(f"Error: Cannot read SQLite database '{db_path}': {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     dashboard = render_live_dashboard(
         turns,
         session_id=resolved_session,
@@ -841,18 +963,29 @@ def watch_cmd(
         ) as live_ctx:
             while True:
                 time.sleep(poll_interval)
-                resolved_session, turns = _read_watch_snapshot(db_path, session)
-                live_ctx.update(
-                    render_live_dashboard(
-                        turns,
-                        session_id=resolved_session,
-                        target_label=str(db_path),
-                        block_size=block_size,
-                        input_price_per_mtok=input_price,
-                        ttl_seconds=ttl_seconds,
-                    ),
-                    refresh=True,
-                )
+                try:
+                    resolved_session, turns = _read_watch_snapshot(db_path, session)
+                    live_ctx.update(
+                        render_live_dashboard(
+                            turns,
+                            session_id=resolved_session,
+                            target_label=str(db_path),
+                            block_size=block_size,
+                            input_price_per_mtok=input_price,
+                            ttl_seconds=ttl_seconds,
+                        ),
+                        refresh=True,
+                    )
+                except (sqlite3.Error, ValueError, OSError) as exc:
+                    live_ctx.update(
+                        Panel(
+                            "[yellow]Cannot read SQLite database: "
+                            f"{_safe_markup(str(exc))}[/yellow]",
+                            title="kvseam watch",
+                            border_style="yellow",
+                        ),
+                        refresh=True,
+                    )
     except KeyboardInterrupt:
         return
 
@@ -890,12 +1023,19 @@ def audit_claude_cmd(
         return
 
     console = Console()
+    unpriced_total = report.main.unpriced_turns + report.subagents.unpriced_turns
+    unpriced_line = (
+        f"\n[yellow]Unpriced Turns:[/yellow]   {unpriced_total} (missing/unknown model)"
+        if unpriced_total > 0
+        else ""
+    )
     summary = (
         f"[bold]Files Scanned:[/bold]    {report.files_scanned}\n"
         f"[bold]Events -> Turns:[/bold]  {report.raw_events_seen} raw -> "
         f"{report.deduplicated_turns} deduplicated\n"
-        f"[bold]Pricing As Of:[/bold]    {report.pricing_as_of} (est. input+cache USD only)\n"
-        f"[dim]{report.methodology}[/dim]"
+        f"[bold]Pricing As Of:[/bold]    {_safe_markup(report.pricing_as_of)} "
+        f"(est. input+cache USD only)\n"
+        f"[dim]{_safe_markup(report.methodology)}[/dim]{unpriced_line}"
     )
     console.print(Panel(summary, title="kvseam audit-claude", border_style="cyan"))
 
@@ -947,8 +1087,8 @@ def audit_claude_cmd(
                 else "-"
             )
             sess_table.add_row(
-                sess.session_id,
-                sess.lane,
+                Text(sanitize_terminal_text(sess.session_id)),
+                Text(sanitize_terminal_text(sess.lane)),
                 str(sess.stats.turn_count),
                 _fmt_pct(sess.stats.cache_hit_rate),
                 str(sess.stats.total_prompt_tokens),
@@ -989,7 +1129,7 @@ def demo_cmd(
         console = Console()
         body = (
             f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
-            f"[bold]Prefix Reuse:[/bold]      {_fmt_pct(simulation.baseline_prefix_reuse_rate)} "
+            f"[bold]Theoretical Overlap:[/bold] {_fmt_pct(simulation.baseline_prefix_reuse_rate)} "
             f"-> [green]{_fmt_pct(simulation.simulated_prefix_reuse_rate)}[/green] "
             f"(rescued {simulation.tokens_rescued} tok / {simulation.blocks_rescued} blk)\n"
             f"[bold]Wasted / Evicted:[/bold]  {analysis.wasted_recompute_tokens} tok (prefix) | "

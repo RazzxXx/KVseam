@@ -97,11 +97,11 @@ kvseam proxy --upstream https://api.anthropic.com --host 127.0.0.1 --port 8787 \
 - **Auditor offline de Claude Code (`kvseam audit-claude`):** Escanea recursivamente `~/.claude/projects/**/*.jsonl` (incluyendo `subagents/`), deduplica eventos de streaming por `requestId`/`message.id` (nunca `uuid`), separa hilo principal vs. subagentes y desglosa los 5 tipos de token de Anthropic (`input`, `output`, `cache_read`, `write_5m` `1.25x`, `write_1h` `2.0x`).
 - **Simulador Offline What-If y TTL:** Cuantifica tokens y bloques KV rescatados al ordenar `tools[]`, canonizar llaves de schemas y estabilizar campos volátiles, además del punto de equilibrio **TTL 5m vs 1h** con tarifas cloud fechadas (`--input-price` sobreescribible; runtimes locales se mantienen en `$0 API cost`).
 - **Cura Activa Segura (`--heal`):** Modo proxy fail-open opt-in que ordena `tools[]` y canoniza llaves de schemas preservando `strict: true`, `mcp_toolset`, `defer_loading`, `input_examples` y **breakpoints `cache_control` finales de Anthropic**. Los modos quirúrgicos `--heal-volatile-system` y `--pin-cache-key` están apagados por defecto.
-- **Modo Privacidad (`--redact`) y Dashboard WAL en vivo:** `--redact` elimina texto plano antes de escribir en SQLite/JSONL (y hashea `prompt_cache_key`, `cached_content`, `cache_salt`, `previous_response_id`), fallando cerrado ante errores de redacción. `kvseam proxy --live` y `kvseam watch` muestran un dashboard Rich en vivo sin tocar la TUI del agente envuelto.
+- **Modo Privacidad (`--redact`) y Dashboard WAL en vivo:** `--redact` elimina texto plano, redacta todos los valores de query string (y quita `user:pass@` de `upstream_url`), y hashea todo `runtime_options` salvo una allowlist explícita de escalares/enums seguros antes de escribir en SQLite/JSONL — fallando cerrado ante errores de redacción. Los archivos `.sqlite`/`.sqlite-wal`/`.sqlite-shm` se protegen con permisos `0600` en POSIX. `kvseam proxy --live` y `kvseam watch` (solo lectura) muestran un dashboard Rich en vivo sin tocar la TUI del agente envuelto.
 
 ## Cómo se compara KVSeam
 
-| Capacidad | KVSeam `v1.0.0` | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `/usage` nativo |
+| Capacidad | KVSeam `v1.1.0` | `kvdiff` | `cachetap` | `claude-code-cache-fix` | `/usage` nativo |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Proxy fail-open + replay offline | Sí | Replay | Proxy | Proxy Claude | No |
 | 4 ecosistemas (OpenAI/Anthropic/Gemini/Local) | Sí | Parcial | Parcial | Solo Claude | Un cliente |
@@ -119,9 +119,9 @@ Sonda en vivo `kvseam doctor` (`--prefix-tokens 160`):
 - Turno 1 (frío): `prompt=1190`, `cached=0`, `load_duration=2837.4 ms`, `prompt_eval=2376.7 ms`, `TTFT=5311.3 ms`
 - Turno 2 (caliente): `prompt=1190`, `cached=1183` (**99.4%**), `load_duration=0.8 ms`, `prompt_eval=45.2 ms`, `TTFT=119.4 ms` (**97.8% de caída en TTFT**)
 
-Suite de 5 escenarios (`python benchmarks/run_scenarios.py --mode upstream --upstream http://127.0.0.1:11434 --model qwen2.5:3b --provider ollama --output-dir /tmp/kvseam_ollama_bench`):
+Suite de 5 escenarios (`uv run python benchmarks/run_scenarios.py --mode upstream --upstream http://127.0.0.1:11434 --model qwen2.5:3b --provider ollama --output-dir /tmp/kvseam_ollama_bench`):
 
-| Escenario | Reuse de Prefijo (est.) | Cached / Prompt Backend | TTFT p50 | Causa detectada | Rescatado (What-If) |
+| Escenario | Solapamiento teórico (est.) | Cached / Prompt Backend | TTFT p50 | Causa detectada | Rescatado (What-If) |
 | --- | ---: | ---: | ---: | --- | ---: |
 | `stable_baseline` | 98.6% | 947 / 1443 | 253.9 ms | `none` | 0 tok |
 | `volatile_system_timestamp` | 4.6% | 49 / 1452 | 1060.5 ms | `volatile_system_field` (x2) | 614 tok (-> 92.2%) |
@@ -129,12 +129,12 @@ Suite de 5 escenarios (`python benchmarks/run_scenarios.py --mode upstream --ups
 | `tool_schema_key_mutation` | 80.5% | 792 / 863 | 287.9 ms | `tool_schema_mutation` (x1) | 58 tok (-> 96.6%) |
 | `history_compaction_shift` | 49.9% | 591 / 857 | 465.7 ms | `history_prefix_shift` (x1) | 0 tok |
 
-*Nota de honestidad:* La demo interactiva alojada en [`razzxxx.github.io/kvseam`](https://razzxxx.github.io/kvseam/) usa una **traza sintética de 8 turnos** (generada por `kvseam demo`) para ilustrar causas típicas de APIs en la nube (`interleaved_request_eviction`, `parallel_cold_race`, `cache_ttl_expired`, cálculo `5m vs 1h TTL`) sin exponer prompts reales. En `tool_schema_key_mutation`, el `json.Marshal` de Go en Ollama 0.40.25 ordena internamente las llaves de mapas antes de renderizar el prompt, por lo que el turno 2 siguió pegando en caché (`424/439`); serializadores crudos y servidores MCP no canónicos sí sufren invalidaciones reales. Todas las cifras de `Reuse de Prefijo` y `Rescatado (What-If)` arriba están marcadas como `ESTIMATED_CHAR_HEURISTIC` para `qwen2.5:3b`.
+*Nota de honestidad:* La demo interactiva alojada en [`razzxxx.github.io/kvseam`](https://razzxxx.github.io/kvseam/) usa una **traza sintética de 8 turnos** (generada por `kvseam demo -o docs/demo/index.html --json`, snapshot `v1.1.0`: **Theoretical Prefix Overlap** `21.4%` (`1120/5245`) -> simulado `38.6%`, **Backend Cache Hit Rate** `12.6%` (`1264/10050`), `979` tokens desperdiciados de prefijo / `68` bloques, `4336` tokens evictados, What-If rescatados `920` tok / `64` blk, costo est. actual `$0.0330` vs simulado `$0.0306` (`$0.0025` ahorro est.), ahorro est. TTL `5m -> 1h` `$0.0023`) para ilustrar causas típicas de APIs en la nube (`interleaved_request_eviction`, `parallel_cold_race`, `cache_ttl_expired`, cálculo `5m vs 1h TTL`) sin exponer prompts reales. En `tool_schema_key_mutation`, el `json.Marshal` de Go en Ollama 0.40.25 ordena internamente las llaves de mapas antes de renderizar el prompt, por lo que el turno 2 siguió pegando en caché (`424/439`); serializadores crudos y servidores MCP no canónicos sí sufren invalidaciones reales. Todas las cifras de `Solapamiento teórico` y `Rescatado (What-If)` arriba están marcadas como `ESTIMATED_CHAR_HEURISTIC` para `qwen2.5:3b` (y `tiktoken (canonical prefix)` para modelos OpenAI conocidos).
 
 Corre la suite determinista sin GPU en cualquier máquina:
 
 ```bash
-python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
+uv run python benchmarks/run_scenarios.py --mode mock --output-dir /tmp/kvseam_demo
 ```
 
 ## Gate de CI fork-safe (GitHub Actions)
@@ -155,19 +155,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --frozen --extra dev --extra tokens
+      # Ruta placeholder: reemplaza tests/traces/session.jsonl por una traza real capturada
       - run: >
           uv run kvseam gate tests/traces/session.jsonl
           --min-prefix-reuse 0.85
+          --min-backend-hit-rate 0.70
           --max-tool-drift 0
           --fail-on-break
           --ignore-compaction
           --github-summary
 ```
 
-Códigos de salida deterministas: `0` (pass), `1` (violación de umbral o ruptura de caché), `2` (datos insuficientes, ej. `< 2` turnos comparables).
+Usa `--min-backend-hit-rate` para exigir un hit rate real reportado por el backend (falla explícitamente si la traza carece de telemetría de caché backend). Sin `--fail-on-break`, `gate` imprime un aviso cada vez que detecta tokens evictados por el backend. Códigos de salida deterministas: `0` (pass), `1` (violación de umbral o ruptura de caché), `2` (datos insuficientes, ej. `< 2` turnos comparables).
 
 ## Gobernanza, seguridad y arquitectura
 
+- [`CHANGELOG.md`](CHANGELOG.md) — Historial de versiones (`v1.1.0`).
 - [`docs/COMPARISON.md`](docs/COMPARISON.md) — Comparativa honesta frente a alternativas y cuándo no usar KVSeam.
 - [`docs/INSTALL.md#espanol`](docs/INSTALL.md#espanol) — Guía de instalación paso a paso para principiantes (ES/EN).
 - [`README.md`](README.md) — Versión en inglés.

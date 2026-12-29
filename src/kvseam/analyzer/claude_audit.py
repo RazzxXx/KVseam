@@ -25,6 +25,7 @@ class ClaudeLaneStats:
     gaps_over_5m: int = 0
     ttl_gap_drops: int = 0
     model_switches: int = 0
+    unpriced_turns: int = 0
     est_input_cache_cost_usd: float | None = None
 
     @property
@@ -56,6 +57,7 @@ class ClaudeLaneStats:
             "gaps_over_5m": self.gaps_over_5m,
             "ttl_gap_drops": self.ttl_gap_drops,
             "model_switches": self.model_switches,
+            "unpriced_turns": self.unpriced_turns,
             "est_input_cache_cost_usd": self.est_input_cache_cost_usd,
         }
 
@@ -282,13 +284,15 @@ def _compute_lane_stats(
 
     total_cost = 0.0
     priced_any = False
+    unpriced_turns = 0
     for ev in events:
         pricing = resolve_pricing(
-            ev.model or "claude-sonnet-4",
+            ev.model or None,
             ProviderFormat.ANTHROPIC_MESSAGES,
             input_price_per_mtok=input_price_per_mtok,
         )
         if pricing is None:
+            unpriced_turns += 1
             continue
         priced_any = True
         total_create = ev.cache_write_5m_tokens + ev.cache_write_1h_tokens
@@ -313,6 +317,7 @@ def _compute_lane_stats(
         gaps_over_5m=gaps_over_5m,
         ttl_gap_drops=ttl_gap_drops,
         model_switches=model_switches,
+        unpriced_turns=unpriced_turns,
         est_input_cache_cost_usd=round(total_cost, 6) if priced_any else None,
     )
 
@@ -331,6 +336,7 @@ def _merge_lane_stats(items: list[ClaudeLaneStats]) -> ClaudeLaneStats:
         gaps_over_5m=sum(i.gaps_over_5m for i in items),
         ttl_gap_drops=sum(i.ttl_gap_drops for i in items),
         model_switches=sum(i.model_switches for i in items),
+        unpriced_turns=sum(i.unpriced_turns for i in items),
         est_input_cache_cost_usd=round(sum(costs), 6) if costs else None,
     )
 
@@ -351,32 +357,31 @@ def audit_claude_transcripts(
     for file_path in files:
         best_by_key: dict[str, _ParsedEvent] = {}
         try:
-            content = file_path.read_text(encoding="utf-8", errors="replace")
+            with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_idx, raw_line in enumerate(fh):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ev = _extract_event(obj, file_path, line_idx)
+                    if ev is None:
+                        continue
+                    raw_events_seen += 1
+                    prev = best_by_key.get(ev.dedup_key)
+                    if prev is None:
+                        best_by_key[ev.dedup_key] = ev
+                    else:
+                        prev_score = (prev.has_stop_reason, prev.output_tokens, prev.line_idx)
+                        curr_score = (ev.has_stop_reason, ev.output_tokens, ev.line_idx)
+                        if curr_score >= prev_score:
+                            best_by_key[ev.dedup_key] = ev
         except OSError:
             continue
-
-        for line_idx, raw_line in enumerate(content.splitlines()):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev = _extract_event(obj, file_path, line_idx)
-            if ev is None:
-                continue
-            raw_events_seen += 1
-            prev = best_by_key.get(ev.dedup_key)
-            if prev is None:
-                best_by_key[ev.dedup_key] = ev
-            else:
-                prev_score = (prev.has_stop_reason, prev.output_tokens, prev.line_idx)
-                curr_score = (ev.has_stop_reason, ev.output_tokens, ev.line_idx)
-                if curr_score >= prev_score:
-                    best_by_key[ev.dedup_key] = ev
 
         if not best_by_key:
             continue
