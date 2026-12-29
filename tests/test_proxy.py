@@ -8,8 +8,10 @@ import io
 import json
 import re
 import socket
+import threading
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -1036,3 +1038,39 @@ async def test_proxy_max_capture_bytes_and_gzip_bomb_passthrough(tmp_path: Path)
         for turn in turns:
             assert turn.proxy_error is not None
             assert "response_too_large" in turn.proxy_error
+
+
+def test_proxy_runtime_get_store_thread_safe_single_init(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "concurrent_init.sqlite"
+    init_count = 0
+    count_lock = threading.Lock()
+    real_store = SessionStore
+
+    def _slow_store(path: Path | str) -> SessionStore:
+        nonlocal init_count
+        time.sleep(0.05)
+        with count_lock:
+            init_count += 1
+        return real_store(path)
+
+    monkeypatch.setattr(proxy_app_mod, "SessionStore", _slow_store)
+    runtime = proxy_app_mod._ProxyRuntime(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="ci"),
+        store=None,
+        http_client=None,
+        transport=None,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(lambda _: runtime.get_store(), range(12)))
+        stores = [s for s, err in results if err is None]
+        assert len(stores) == 12
+        assert init_count == 1
+        first = stores[0]
+        assert first is not None
+        assert all(s is first for s in stores)
+    finally:
+        asyncio.run(runtime.aclose())

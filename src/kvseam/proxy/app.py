@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Coroutine, Mapping
@@ -329,6 +330,7 @@ class _ProxyRuntime:
         self._owns_client = http_client is None
         self._transport = transport
         self._session_ready = False
+        self._store_lock = threading.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
     def track_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
@@ -348,24 +350,25 @@ class _ProxyRuntime:
             await asyncio.shield(task)
 
     def get_store(self) -> tuple[SessionStore | None, str | None]:
-        if self._store is None:
-            try:
-                self._store = SessionStore(self.config.db_path)
-            except Exception as exc:
-                return None, f"store_open:{type(exc).__name__}: {exc}"
-        if not self._session_ready:
-            try:
-                self._store.ensure_session(
-                    self.config.session_id,
-                    upstream_url=sanitize_upstream_url(
-                        self.config.upstream_url,
-                        redact_all_query=self.config.redact,
-                    ),
-                )
-                self._session_ready = True
-            except Exception as exc:
-                return self._store, f"ensure_session:{type(exc).__name__}: {exc}"
-        return self._store, None
+        with self._store_lock:
+            if self._store is None:
+                try:
+                    self._store = SessionStore(self.config.db_path)
+                except Exception as exc:
+                    return None, f"store_open:{type(exc).__name__}: {exc}"
+            if not self._session_ready:
+                try:
+                    self._store.ensure_session(
+                        self.config.session_id,
+                        upstream_url=sanitize_upstream_url(
+                            self.config.upstream_url,
+                            redact_all_query=self.config.redact,
+                        ),
+                    )
+                    self._session_ready = True
+                except Exception as exc:
+                    return self._store, f"ensure_session:{type(exc).__name__}: {exc}"
+            return self._store, None
 
     def get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -383,9 +386,10 @@ class _ProxyRuntime:
         if self._owns_client and self._client is not None:
             await self._client.aclose()
             self._client = None
-        if self._owns_store and self._store is not None:
-            self._store.close()
-            self._store = None
+        with self._store_lock:
+            if self._owns_store and self._store is not None:
+                self._store.close()
+                self._store = None
 
 
 def create_proxy_app(

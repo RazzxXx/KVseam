@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 from kvseam.models import (
     CacheTelemetry,
@@ -219,3 +223,26 @@ def test_store_migrates_v1_schema_to_latest_idempotently(tmp_path: Path) -> None
     with SessionStore(db_file) as store2:
         assert store2.get_schema_version() == SCHEMA_VERSION
         assert store2.get_turn("migrated-1") is not None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission bits only")
+def test_store_enforces_0600_permissions_on_sqlite_and_wal_sidecars(tmp_path: Path) -> None:
+    db_file = tmp_path / "secure.sqlite"
+    with SessionStore(db_file) as store:
+        assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
+        store.ensure_session("perm-sess", upstream_url="http://127.0.0.1:8000")
+        store.record_turn(_make_turn("p1", "perm-sess", 1))
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{db_file}{suffix}")
+            assert candidate.exists(), f"Expected {candidate} to exist in WAL mode"
+            assert stat.S_IMODE(candidate.stat().st_mode) == 0o600
+
+    # Re-opening a loosely permissioned DB tightens permissions back to 0600
+    os.chmod(db_file, 0o644)
+    with SessionStore(db_file) as store:
+        assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
+        store.record_turn(_make_turn("p2", "perm-sess", 2))
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{db_file}{suffix}")
+            if candidate.exists():
+                assert stat.S_IMODE(candidate.stat().st_mode) == 0o600

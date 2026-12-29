@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -165,7 +167,18 @@ class SessionStore:
         self._conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._closed = False
+        self._sidecars_tightened = False
         self._initialize()
+
+    def _tighten_file_permissions(self) -> None:
+        if os.name != "posix" or self._db_path_str == ":memory:":
+            return
+        wal_path = f"{self._db_path_str}-wal"
+        shm_path = f"{self._db_path_str}-shm"
+        for path_str in (self._db_path_str, wal_path, shm_path):
+            with suppress(OSError):
+                os.chmod(path_str, 0o600)
+        self._sidecars_tightened = os.path.exists(wal_path) and os.path.exists(shm_path)
 
     @property
     def db_path(self) -> str:
@@ -222,6 +235,7 @@ class SessionStore:
                         " VALUES (?, ?)",
                         (SCHEMA_VERSION, _utc_now_iso()),
                     )
+            self._tighten_file_permissions()
 
     def get_schema_version(self) -> int:
         with self._lock:
@@ -267,7 +281,11 @@ class SessionStore:
                     )
             info = self._get_session_unlocked(session_id)
             assert info is not None
-            return info
+        if not self._sidecars_tightened:
+            with self._lock:
+                if not self._sidecars_tightened:
+                    self._tighten_file_permissions()
+        return info
 
     def _get_session_unlocked(self, session_id: str) -> SessionInfo | None:
         row = self._conn.execute(
@@ -404,7 +422,11 @@ class SessionStore:
                     tel.cache_creation_1h_tokens,
                 ),
             )
-            return stored
+        if not self._sidecars_tightened:
+            with self._lock:
+                if not self._sidecars_tightened:
+                    self._tighten_file_permissions()
+        return stored
 
     def get_turn(self, turn_id: str) -> CapturedTurn | None:
         with self._lock:
