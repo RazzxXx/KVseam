@@ -33,6 +33,7 @@ from kvseam.proxy import (
     create_proxy_app,
     run_doctor_probe,
     run_wrapped_command,
+    validate_upstream_url,
 )
 from kvseam.report import (
     generate_demo_report,
@@ -213,7 +214,11 @@ def proxy_cmd(
         heal_volatile_system=heal_volatile_system,
         pin_cache_key=pin_cache_key,
     )
-    proxy_app = create_proxy_app(config)
+    try:
+        proxy_app = create_proxy_app(config)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     if use_live:
         initial = render_live_dashboard(
             (),
@@ -702,6 +707,11 @@ def wrap_cmd(
         heal_volatile_system=heal_volatile_system,
         pin_cache_key=pin_cache_key,
     )
+    try:
+        validate_upstream_url(upstream)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     rc = run_wrapped_command(command, config)
     if captured_count > 0:
         console.print(

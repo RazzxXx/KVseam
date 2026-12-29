@@ -28,7 +28,7 @@ from kvseam.models import (
     ProviderFormat,
     TokenCountMode,
 )
-from kvseam.proxy import ProxyConfig, create_proxy_app
+from kvseam.proxy import ProxyConfig, create_proxy_app, is_loopback_host, validate_upstream_url
 from kvseam.proxy import app as proxy_app_mod
 from kvseam.store import SessionStore
 
@@ -560,3 +560,137 @@ async def test_proxy_gemini_json_sse_and_query_secret_redaction(tmp_path: Path) 
     for blob in (raw_db, raw_jsonl):
         assert query_secret.encode() not in blob
         assert header_secret.encode() not in blob
+
+
+async def _send_raw_asgi_request(
+    app: Starlette,
+    *,
+    method: str = "GET",
+    path: str,
+    raw_path: bytes | None = None,
+    query_string: bytes = b"",
+) -> tuple[int, bytes]:
+    scope: dict[str, object] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "query_string": query_string,
+        "headers": [(b"host", b"proxy.local")],
+        "server": ("proxy.local", 80),
+    }
+    if raw_path is not None:
+        scope["raw_path"] = raw_path
+
+    sent_req = False
+    status_code = 0
+    body_parts: list[bytes] = []
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent_req
+        if not sent_req:
+            sent_req = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])  # type: ignore[arg-type]
+        elif message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if isinstance(chunk, bytes):
+                body_parts.append(chunk)
+
+    await app(scope, receive, send)
+    return status_code, b"".join(body_parts)
+
+
+async def test_proxy_blocks_path_traversal_and_raw_encodings(tmp_path: Path) -> None:
+    db_file = tmp_path / "traversal.sqlite"
+    upstream_app, state = create_mock_upstream(block_size=16)
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local/api/v1", db_path=db_file, session_id="trv"),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+
+    raw_cases: list[tuple[str, bytes | None]] = [
+        ("/v1/../admin", None),
+        ("/v1/admin", b"/v1/../admin"),
+        ("/v1/admin", b"/v1/%2e%2e/admin"),
+        ("/v1/admin", b"/v1/%252e%252e/admin"),
+        ("/v1/admin", b"/v1\\..\\admin"),
+        ("/v1/admin", b"/v1/%5c/admin"),
+        ("/v1/admin", b"/v1/%255c/admin"),
+        ("//evil.com/v1/chat", b"//evil.com/v1/chat"),
+    ]
+    for path, raw_path in raw_cases:
+        status, body = await _send_raw_asgi_request(proxy_app, path=path, raw_path=raw_path)
+        assert status == 400, f"Expected 400 for path={path!r}, raw_path={raw_path!r}"
+        assert json.loads(body)["error"] == "invalid_path"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+    ) as client:
+        for req_path in (
+            "/v1/%2e%2e/secret",
+            "/v1/%252e%252e/secret",
+            "/v1/%5c/secret",
+        ):
+            resp = await client.get(req_path)
+            assert resp.status_code == 400
+
+    assert state.requests == []
+
+    # Direct boundary check in _build_target_url against prefixed upstream
+    base = httpx.URL("http://mock.local/api/v1")
+    with pytest.raises(ValueError, match="escapes upstream origin or prefix"):
+        proxy_app_mod._build_target_url(base, "/../admin", "")
+
+
+def test_proxy_validates_upstream_scheme_and_warns_non_loopback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_file = tmp_path / "scheme.sqlite"
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://mock.local",
+        "javascript:alert(1)",
+        "http:///no-host",
+        "",
+        "http://mock.local\r\nX-Injected: 1",
+    ):
+        with pytest.raises(ValueError):
+            validate_upstream_url(bad_url)
+        with pytest.raises(ValueError):
+            create_proxy_app(ProxyConfig(upstream_url=bad_url, db_path=db_file))
+
+    runner = CliRunner()
+    bad_cli = runner.invoke(cli_app, ["proxy", "--upstream", "file:///etc/passwd"])
+    assert bad_cli.exit_code == 2
+    assert "only http/https" in bad_cli.output
+
+    bad_wrap = runner.invoke(
+        cli_app, ["wrap", "--upstream", "ftp://mock.local", "--", "python", "--version"]
+    )
+    assert bad_wrap.exit_code == 2
+    assert "only http/https" in bad_wrap.output
+
+    for loopback in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        assert is_loopback_host(loopback) is True
+        create_proxy_app(
+            ProxyConfig(upstream_url="http://127.0.0.1:9", host=loopback, db_path=db_file)
+        )
+    assert capsys.readouterr().err == ""
+
+    for non_loopback in ("0.0.0.0", "192.168.1.10"):
+        assert is_loopback_host(non_loopback) is False
+        create_proxy_app(
+            ProxyConfig(upstream_url="http://127.0.0.1:9", host=non_loopback, db_path=db_file)
+        )
+        err = capsys.readouterr().err
+        assert "WARNING:" in err
+        assert non_loopback in err

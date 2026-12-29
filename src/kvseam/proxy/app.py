@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
-from urllib.parse import parse_qsl, urlencode
+from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode
 
 import httpx
 from starlette.applications import Starlette
@@ -51,6 +53,9 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 _ALL_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
+_ALLOWED_UPSTREAM_SCHEMES = frozenset({"http", "https"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_UNQUOTE_ROUNDS = 5
 _SENSITIVE_QUERY_PARAMS = frozenset(
     {"key", "api_key", "apikey", "token", "access_token", "auth", "secret"}
 )
@@ -84,15 +89,91 @@ def _sanitize_errors_for_redaction(errors: list[str]) -> str:
     return "; ".join(sanitized)
 
 
-def _build_target_url(upstream_url: str, path: str, query: str) -> str:
-    base = upstream_url.rstrip("/")
+def is_loopback_host(host: str) -> bool:
+    """Return True when *host* refers to a local loopback interface."""
+    normalized = host.strip().lower().strip("[]")
+    return normalized in _LOOPBACK_HOSTS
+
+
+def validate_upstream_url(upstream_url: str) -> httpx.URL:
+    """Validate that *upstream_url* uses ``http`` or ``https`` and includes a host."""
+    if not upstream_url or not upstream_url.strip():
+        raise ValueError("Upstream URL must not be empty.")
+    if any(ch in upstream_url for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Upstream URL contains forbidden control characters.")
+    try:
+        parsed = httpx.URL(upstream_url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Upstream URL is malformed.") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_UPSTREAM_SCHEMES:
+        raise ValueError(
+            f"Unsupported upstream URL scheme '{scheme or '<none>'}'; only http/https are allowed."
+        )
+    if not parsed.host:
+        raise ValueError("Upstream URL must include a hostname.")
+    return parsed
+
+
+def _validate_request_path(scope: Mapping[str, Any]) -> str:
+    """Validate ASGI ``path`` and ``raw_path`` against traversal and encoding tricks."""
+    scope_path = str(scope.get("path") or "/")
+    raw_path_obj = scope.get("raw_path")
+    candidates: list[str] = [scope_path]
+    if isinstance(raw_path_obj, (bytes, bytearray)) and raw_path_obj:
+        candidates.append(bytes(raw_path_obj).decode("latin-1"))
+
+    for candidate in candidates:
+        curr = candidate
+        for _ in range(_MAX_UNQUOTE_ROUNDS + 1):
+            if any(ch in curr for ch in ("\x00", "\r", "\n")):
+                raise ValueError("Request path contains forbidden control characters.")
+            if "\\" in curr:
+                raise ValueError("Request path contains forbidden backslash.")
+            if ".." in curr:
+                raise ValueError("Request path contains forbidden traversal sequence.")
+            if curr.startswith("//"):
+                raise ValueError("Request path must not start with '//'.")
+            decoded = unquote(curr)
+            if decoded == curr:
+                break
+            curr = decoded
+
+    if not scope_path.startswith("/"):
+        raise ValueError("Request path must start with '/'.")
+    return scope_path
+
+
+def _build_target_url(base_url: httpx.URL, path: str, query: str) -> httpx.URL:
+    base_path = base_url.path.rstrip("/")
     req_path = path if path.startswith("/") else f"/{path}"
-    if base.lower().endswith("/v1") and (req_path == "/v1" or req_path.startswith("/v1/")):
+    if base_path.lower().endswith("/v1") and (req_path == "/v1" or req_path.startswith("/v1/")):
         req_path = req_path[3:] or "/"
-    url = f"{base}{req_path}"
-    if query:
-        url = f"{url}?{query}"
-    return url
+    joined_path = f"{base_path}{req_path}"
+    base_query = base_url.query.decode("ascii") if base_url.query else ""
+    merged_query = f"{base_query}&{query}" if base_query and query else base_query or query
+
+    target = base_url.copy_with(
+        path=joined_path,
+        query=merged_query.encode("ascii") if merged_query else b"",
+    )
+    target = httpx.URL(str(target))
+
+    if (
+        target.scheme != base_url.scheme
+        or target.host != base_url.host
+        or target.port != base_url.port
+        or target.userinfo != base_url.userinfo
+    ):
+        raise ValueError("Target URL escapes upstream origin or prefix")
+
+    if base_path:
+        if not (target.path == base_path or target.path.startswith(f"{base_path}/")):
+            raise ValueError("Target URL escapes upstream origin or prefix")
+    elif not target.path.startswith("/"):
+        raise ValueError("Target URL escapes upstream origin or prefix")
+
+    return target
 
 
 def _filter_headers(
@@ -205,6 +286,13 @@ def create_proxy_app(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Starlette:
     """Create a fail-open Starlette ASGI proxy forwarding traffic to *config.upstream_url*."""
+    base_upstream_url = validate_upstream_url(config.upstream_url)
+    if not is_loopback_host(config.host):
+        print(
+            f"WARNING: kvseam proxy binding to non-loopback host '{config.host}' "
+            "exposes the proxy to the network. Prefer 127.0.0.1, localhost, or ::1.",
+            file=sys.stderr,
+        )
     runtime = _ProxyRuntime(
         config,
         store=store,
@@ -303,10 +391,19 @@ def create_proxy_app(
                 config.on_turn_captured(stored_turn)
 
     async def proxy_endpoint(request: Request) -> Response:
-        endpoint = request.url.path or "/"
-        query = request.url.query
+        try:
+            endpoint = _validate_request_path(request.scope)
+            query = request.url.query
+            target_url = _build_target_url(base_upstream_url, endpoint, query)
+        except ValueError:
+            return JSONResponse(
+                {
+                    "error": "invalid_path",
+                    "detail": "Request path rejected by proxy security checks.",
+                },
+                status_code=400,
+            )
         stored_endpoint = _sanitize_endpoint_for_storage(endpoint, query)
-        target_url = _build_target_url(config.upstream_url, endpoint, query)
         raw_body = await request.body()
         req_headers = _filter_headers(request.headers)
         is_post = request.method.upper() == "POST"
@@ -479,4 +576,9 @@ def create_proxy_app(
     return Starlette(routes=routes, lifespan=lifespan)
 
 
-__all__ = ["ProxyConfig", "create_proxy_app"]
+__all__ = [
+    "ProxyConfig",
+    "create_proxy_app",
+    "is_loopback_host",
+    "validate_upstream_url",
+]
