@@ -1119,3 +1119,54 @@ async def test_proxy_record_turn_failure_propagates_to_callback(
             assert "SECRET_DISK_DETAIL" not in err
         else:
             assert "SECRET_DISK_DETAIL" in err
+
+
+async def test_proxy_preserves_duplicate_headers_request_and_response(tmp_path: Path) -> None:
+    db_file = tmp_path / "dup_headers.sqlite"
+    seen_req_custom: list[list[str]] = []
+    cookie_a = "sid=abc123; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    cookie_b = "theme=dark; HttpOnly; Path=/"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_req_custom.append(request.headers.get_list("x-custom"))
+        resp_headers = [
+            ("set-cookie", cookie_a),
+            ("set-cookie", cookie_b),
+            ("vary", "Origin"),
+            ("vary", "Accept-Encoding"),
+        ]
+        if request.headers.get("x-stream") == "1":
+            resp_headers.append(("content-type", "text/event-stream"))
+            return httpx.Response(
+                200,
+                headers=resp_headers,
+                stream=_FaultyAsyncByteStream(
+                    [b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n']
+                ),
+            )
+        resp_headers.append(("content-type", "application/json"))
+        return httpx.Response(200, headers=resp_headers, content=b'{"ok":true}')
+
+    proxy_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id="dup"),
+        transport=httpx.MockTransport(_handler),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+    ) as client:
+        for stream_flag in ("0", "1"):
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers=[
+                    ("x-custom", "first"),
+                    ("x-custom", "second"),
+                    ("x-stream", stream_flag),
+                ],
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert resp.status_code == 200
+            assert resp.headers.get_list("set-cookie") == [cookie_a, cookie_b]
+            assert resp.headers.get_list("vary") == ["Origin", "Accept-Encoding"]
+            assert len(resp.headers.get_list("content-type")) == 1
+
+    assert seen_req_custom == [["first", "second"], ["first", "second"]]

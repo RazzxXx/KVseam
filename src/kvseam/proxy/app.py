@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -227,25 +227,41 @@ def _build_target_url(base_url: httpx.URL, path: str, query: str) -> httpx.URL:
     return target
 
 
+def _iter_header_items(headers: Any) -> list[tuple[str, str]]:
+    multi = getattr(headers, "multi_items", None)
+    if callable(multi):
+        return [(str(k), str(v)) for k, v in multi()]
+    if isinstance(headers, Mapping):
+        return [(str(k), str(v)) for k, v in headers.items()]
+    return [(str(k), str(v)) for k, v in headers]
+
+
 def _filter_headers(
-    headers: Mapping[str, str],
+    headers: Any,
     *,
     drop_content_encoding: bool = False,
-) -> dict[str, str]:
+) -> list[tuple[str, str]]:
+    items = _iter_header_items(headers)
     connection_tokens: set[str] = set()
-    conn_val = headers.get("connection")
-    if conn_val:
-        connection_tokens = {tok.strip().lower() for tok in conn_val.split(",") if tok.strip()}
+    for key, value in items:
+        if key.lower() == "connection" and value:
+            connection_tokens.update(tok.strip().lower() for tok in value.split(",") if tok.strip())
 
-    filtered: dict[str, str] = {}
-    for key, value in headers.items():
+    filtered: list[tuple[str, str]] = []
+    for key, value in items:
         low = key.lower()
         if low in _HOP_BY_HOP_HEADERS or low in connection_tokens:
             continue
         if drop_content_encoding and low == "content-encoding":
             continue
-        filtered[key] = value
+        filtered.append((key, value))
     return filtered
+
+
+def _apply_response_headers(response: Response, headers: Sequence[tuple[str, str]]) -> Response:
+    for key, value in headers:
+        response.headers.append(key, value)
+    return response
 
 
 def _is_streaming_response(content_type: str) -> bool:
@@ -719,10 +735,12 @@ def create_proxy_app(
             chunk_iter = (
                 upstream_resp.aiter_bytes() if has_content_encoding else upstream_resp.aiter_raw()
             )
-            return StreamingResponse(
-                _make_passthrough_stream(chunk_iter, streamed_flag=True, capture_sse=True),
-                status_code=upstream_resp.status_code,
-                headers=resp_headers,
+            return _apply_response_headers(
+                StreamingResponse(
+                    _make_passthrough_stream(chunk_iter, streamed_flag=True, capture_sse=True),
+                    status_code=upstream_resp.status_code,
+                ),
+                resp_headers,
             )
 
         # Non-streaming path: enforce response capture cap and decompression bomb guard.
@@ -735,14 +753,16 @@ def create_proxy_app(
             use_bytes = upstream_resp.is_stream_consumed
             resp_headers = _filter_headers(upstream_resp.headers, drop_content_encoding=use_bytes)
             oversized_iter = upstream_resp.aiter_bytes() if use_bytes else upstream_resp.aiter_raw()
-            return StreamingResponse(
-                _make_passthrough_stream(
-                    oversized_iter,
-                    streamed_flag=False,
-                    capture_sse=False,
+            return _apply_response_headers(
+                StreamingResponse(
+                    _make_passthrough_stream(
+                        oversized_iter,
+                        streamed_flag=False,
+                        capture_sse=False,
+                    ),
+                    status_code=upstream_resp.status_code,
                 ),
-                status_code=upstream_resp.status_code,
-                headers=resp_headers,
+                resp_headers,
             )
 
         resp_chunks: list[bytes] = []
@@ -760,14 +780,16 @@ def create_proxy_app(
                     resp_headers = _filter_headers(
                         upstream_resp.headers, drop_content_encoding=True
                     )
-                    return StreamingResponse(
-                        _make_passthrough_stream(
-                            _replay_chunks(resp_chunks, chunk, resp_iter),
-                            streamed_flag=False,
-                            capture_sse=False,
+                    return _apply_response_headers(
+                        StreamingResponse(
+                            _make_passthrough_stream(
+                                _replay_chunks(resp_chunks, chunk, resp_iter),
+                                streamed_flag=False,
+                                capture_sse=False,
+                            ),
+                            status_code=upstream_resp.status_code,
                         ),
-                        status_code=upstream_resp.status_code,
-                        headers=resp_headers,
+                        resp_headers,
                     )
                 resp_chunks.append(chunk)
                 resp_len += len(chunk)
@@ -888,10 +910,12 @@ def create_proxy_app(
             )
 
         resp_headers = _filter_headers(upstream_resp.headers, drop_content_encoding=True)
-        return Response(
-            content=resp_body,
-            status_code=upstream_resp.status_code,
-            headers=resp_headers,
+        return _apply_response_headers(
+            Response(
+                content=resp_body,
+                status_code=upstream_resp.status_code,
+            ),
+            resp_headers,
         )
 
     routes = [Route("/{path:path}", proxy_endpoint, methods=_ALL_METHODS)]
