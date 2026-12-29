@@ -175,3 +175,105 @@ def test_cli_gate_github_summary_and_markdown_out(
     )
     assert res_no_env.exit_code == 0
     assert "GITHUB_STEP_SUMMARY is not set" in res_no_env.output
+
+
+def test_cli_sanitizes_terminal_escapes_and_preserves_json(tmp_path: Path) -> None:
+    import io
+
+    from rich.console import Console
+
+    from kvseam.cli.main import render_turn_summary
+
+    evil = "\x1b]52;c;ZGF0YQ==\x07\x1b[31m[bold red]spoof[/bold red]\rline"
+    db_file = tmp_path / "esc.sqlite"
+    with SessionStore(db_file) as store:
+        for seq, sys_text in ((1, f"A {evil} " * 4), (2, f"B {evil} " * 4)):
+            raw = json.dumps(
+                {
+                    "model": evil,
+                    "messages": [
+                        {"role": "system", "content": sys_text},
+                        {"role": "user", "content": evil},
+                    ],
+                }
+            )
+            norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+            store.record_turn(
+                CapturedTurn(
+                    turn_id=f"e-{seq}",
+                    session_id=f"sess-{evil}",
+                    seq_num=seq,
+                    timestamp_utc=f"2026-12-27T00:00:0{seq}+00:00",
+                    provider=ProviderFormat.OPENAI_CHAT,
+                    endpoint="/v1/chat/completions",
+                    model=evil,
+                    ttft_ms=5.0,
+                    total_latency_ms=10.0,
+                    status_code=200,
+                    streamed=False,
+                    request_raw_json=raw,
+                    normalized_payload=norm,
+                    telemetry=CacheTelemetry(
+                        prompt_tokens=32,
+                        cached_tokens=0,
+                        token_count_mode=TokenCountMode.BACKEND_REPORTED,
+                    ),
+                    proxy_error=f"fail-{evil}",
+                )
+            )
+        turns = store.list_turns(f"sess-{evil}")
+
+    buf = io.StringIO()
+    render_turn_summary(turns[0], Console(file=buf, force_terminal=False, width=160))
+    summary_out = buf.getvalue()
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in summary_out
+    assert "[bold red]spoof[/bold red]" in summary_out
+    assert "\\[bold red]" not in summary_out
+
+    res_diff = runner.invoke(cli_app, ["diff", str(db_file), "1", "2"])
+    assert res_diff.exit_code == 0
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in res_diff.output
+    assert "\\[bold red]" not in res_diff.output
+
+    res_gate = runner.invoke(cli_app, ["gate", str(db_file), "--min-prefix-reuse", "1.0"])
+    assert res_gate.exit_code == 1
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in res_gate.output
+    assert "\\[bold red]" not in res_gate.output
+
+    # JSON output must remain untouched (raw strings preserved)
+    res_json = runner.invoke(cli_app, ["analyze", str(db_file), "--json"])
+    assert res_json.exit_code == 0
+    data = json.loads(res_json.output)
+    assert data["session_id"] == f"sess-{evil}"
+
+    # audit-claude Rich escaping vs --json preservation
+    claude_file = tmp_path / "claude_esc.jsonl"
+    claude_file.write_text(
+        json.dumps(
+            {
+                "requestId": "req_esc",
+                "sessionId": evil,
+                "timestamp": "2026-12-27T00:00:00Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-20250514",
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_audit_rich = runner.invoke(cli_app, ["audit-claude", str(claude_file)])
+    assert res_audit_rich.exit_code == 0
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in res_audit_rich.output
+    assert "\\[bold red]" not in res_audit_rich.output
+
+    res_audit_json = runner.invoke(cli_app, ["audit-claude", str(claude_file), "--json"])
+    assert res_audit_json.exit_code == 0
+    assert json.loads(res_audit_json.output)["sessions"][0]["session_id"] == evil

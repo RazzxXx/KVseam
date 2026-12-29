@@ -29,7 +29,7 @@ from kvseam.models import (
     redact_normalized_payload,
 )
 from kvseam.proxy import ProxyConfig, create_proxy_app
-from kvseam.report import render_live_dashboard, write_xray_report
+from kvseam.report import render_live_dashboard, sanitize_terminal_text, write_xray_report
 from kvseam.store import SessionStore, load_jsonl
 
 runner = CliRunner()
@@ -490,6 +490,63 @@ def test_cli_watch_once_and_non_tty_live_fallback(
     assert res_live_fallback.exit_code == 0
     assert ran_server is True
     assert "falling back to line logs" in res_live_fallback.output
+
+
+def test_sanitize_terminal_text_and_live_dashboard_escaping() -> None:
+    raw = (
+        "line1\r\n"
+        "\x1b[31mRED\x1b[0m\t"
+        "\x9b1mC1\x9b0m "
+        "\x1b]8;;https://evil.test\x07click\x1b]8;;\x1b\\ "
+        "\x9d0;title\x07 "
+        "\x1bPdcs\x1b\\ "
+        "\x1b_apc\x1b\\ "
+        "\x1b^pm\x1b\\ "
+        "fake\rspoof\x00\x07\x7f"
+    )
+    cleaned = sanitize_terminal_text(raw)
+    assert cleaned == "line1\nRED\tC1 click     fakespoof"
+
+    evil_model = "\x1b]52;c;ZGF0YQ==\x07\x1b[31m[bold red]evil[/bold red]\rspoof"
+    evil_session = "sess-\x1b[32m[red]boom[/red]\r\n"
+    evil_target = "http://mock\x1b]0;t\x07[underline]x[/underline]"
+    turn = CapturedTurn(
+        turn_id="t-esc",
+        session_id=evil_session,
+        seq_num=1,
+        timestamp_utc="2026-12-27T00:00:01+00:00",
+        provider=ProviderFormat.OPENAI_CHAT,
+        endpoint="/v1/chat/completions",
+        model=evil_model,
+        ttft_ms=5.0,
+        total_latency_ms=10.0,
+        status_code=200,
+        streamed=True,
+        request_raw_json="{}",
+        normalized_payload=None,
+        telemetry=CacheTelemetry(
+            prompt_tokens=10,
+            cached_tokens=0,
+            token_count_mode=TokenCountMode.BACKEND_REPORTED,
+        ),
+        proxy_error="err-\x1b[31m[bold]x[/bold]\rbad",
+    )
+    console = Console(width=140, record=True)
+    console.print(
+        render_live_dashboard(
+            [turn],
+            session_id=evil_session,
+            target_label=evil_target,
+        )
+    )
+    out = console.export_text()
+    for ctrl in ("\x1b", "\x9b", "\x9d", "\x07", "\r"):
+        assert ctrl not in out
+    # Rich Text cells must preserve bracket text WITHOUT literal backslashes.
+    assert "[bold red]evil[/bold red]" in out
+    assert "\\[bold red]" not in out
+    assert "[red]boom[/red]" in out
+    assert "[underline]x[/underline]" in out
 
 
 @pytest.mark.asyncio

@@ -16,8 +16,10 @@ import typer
 import uvicorn
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from kvseam import __version__
 from kvseam.analyzer import (
@@ -40,6 +42,7 @@ from kvseam.report import (
     generate_demo_report,
     render_gate_markdown,
     render_live_dashboard,
+    sanitize_terminal_text,
     write_xray_report,
 )
 from kvseam.store import SessionStore
@@ -71,9 +74,13 @@ def main(
     """KVSeam CLI entrypoint."""
 
 
+def _safe_markup(value: str) -> str:
+    return rich_escape(sanitize_terminal_text(value))
+
+
 def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
     """Render a concise startup banner showing proxy endpoints and usage hints."""
-    local_base = f"http://{config.host}:{config.port}"
+    local_base = f"http://{_safe_markup(config.host)}:{config.port}"
     heal_parts: list[str] = []
     if config.heal:
         heal_parts.append("enabled")
@@ -83,12 +90,14 @@ def render_proxy_banner(config: ProxyConfig, console: Console) -> None:
         heal_parts.append("pin-cache-key")
     heal_line = f"[green]{', '.join(heal_parts)}[/green]" if heal_parts else "disabled"
     redact_line = "[yellow]enabled[/yellow]" if config.redact else "disabled"
-    safe_upstream = sanitize_upstream_url(config.upstream_url, redact_all_query=config.redact)
+    safe_upstream = _safe_markup(
+        sanitize_upstream_url(config.upstream_url, redact_all_query=config.redact)
+    )
     body = (
         f"[bold]Local Proxy:[/bold]  {local_base}\n"
         f"[bold]Upstream:[/bold]     {safe_upstream}\n"
-        f"[bold]SQLite DB:[/bold]    {config.db_path}\n"
-        f"[bold]Session ID:[/bold]   {config.session_id}\n"
+        f"[bold]SQLite DB:[/bold]    {_safe_markup(str(config.db_path))}\n"
+        f"[bold]Session ID:[/bold]   {_safe_markup(config.session_id)}\n"
         f"[bold]Auto-Heal:[/bold]    {heal_line}\n"
         f"[bold]Redact Mode:[/bold]  {redact_line}\n\n"
         f"[dim]Point your client at KVSeam:[/dim]\n"
@@ -107,10 +116,16 @@ def render_turn_summary(turn: CapturedTurn, console: Console) -> None:
     ratio = tel.cache_hit_ratio
     metric_tag = f"{ratio * 100:.0f}%" if ratio is not None else tel.token_count_mode.value
     mode_tag = "sse" if turn.streamed else "json"
-    model_str = turn.model or "-"
-    heal_tag = f" [green][healed:{','.join(turn.heal_actions)}][/green]" if turn.healed else ""
+    model_str = _safe_markup(turn.model or "-")
+    heal_tag = (
+        f" [green][healed:{_safe_markup(','.join(turn.heal_actions))}][/green]"
+        if turn.healed
+        else ""
+    )
     redact_tag = " [yellow][redacted][/yellow]" if turn.redacted else ""
-    err_suffix = f" [yellow]fail-open({turn.proxy_error})[/yellow]" if turn.proxy_error else ""
+    err_suffix = (
+        f" [yellow]fail-open({_safe_markup(turn.proxy_error)})[/yellow]" if turn.proxy_error else ""
+    )
     console.print(
         f"[bold]#{turn.seq_num}[/bold] [{turn.status_code}] {turn.provider.value} "
         f"{model_str} ({mode_tag}) ttft={ttft_str} total={turn.total_latency_ms:.1f}ms "
@@ -286,7 +301,8 @@ def analyze_cmd(
         str(analysis.backend_prompt_tokens) if analysis.backend_prompt_tokens is not None else "-"
     )
     summary_body = (
-        f"[bold]Session:[/bold]           {analysis.session_id} ({analysis.turn_count} turns)\n"
+        f"[bold]Session:[/bold]           {_safe_markup(analysis.session_id)} "
+        f"({analysis.turn_count} turns)\n"
         f"[bold]Prefix Reuse Rate:[/bold] {_fmt_pct(analysis.prefix_reuse_rate)}{est_note}\n"
         f"[bold]Backend Hit Rate:[/bold]  {_fmt_pct(analysis.backend_cache_hit_rate)} "
         f"(cached={cached_val} / prompt={prompt_val})\n"
@@ -341,10 +357,11 @@ def diff_cmd(
     est_tag = "estimated" if al.is_estimated else al.token_count_mode.value
     causes = ", ".join(c.value for c in report.root_causes)
     body = (
-        f"[bold]Session:[/bold]       {resolved_session} (#{seq_a} -> #{seq_b})\n"
-        f"[bold]Root Causes:[/bold]   {causes}\n"
-        f"[bold]Section/Field:[/bold] {al.culprit_section or '-'} / {report.culprit_field or '-'}\n"
-        f"[bold]JSONPath:[/bold]      {report.json_path or '-'}\n"
+        f"[bold]Session:[/bold]       {_safe_markup(resolved_session)} (#{seq_a} -> #{seq_b})\n"
+        f"[bold]Root Causes:[/bold]   {_safe_markup(causes)}\n"
+        f"[bold]Section/Field:[/bold] {_safe_markup(al.culprit_section or '-')} / "
+        f"{_safe_markup(report.culprit_field or '-')}\n"
+        f"[bold]JSONPath:[/bold]      {_safe_markup(report.json_path or '-')}\n"
         f"[bold]Boundary:[/bold]      byte={al.first_divergent_byte} "
         f"token={al.first_divergent_token} block={al.first_divergent_block} "
         f"(size={al.block_size}, {est_tag})\n"
@@ -352,13 +369,13 @@ def diff_cmd(
         f"invalidated={al.invalidated_blocks} total={al.total_blocks} "
         f"wasted={al.wasted_recompute_tokens} tok (prefix) | "
         f"evicted={report.evicted_tokens} tok (backend)\n"
-        f"[bold]Summary:[/bold]       {report.summary}\n"
-        f"[bold]Fix:[/bold]           {report.recommendation}"
+        f"[bold]Summary:[/bold]       {_safe_markup(report.summary)}\n"
+        f"[bold]Fix:[/bold]           {_safe_markup(report.recommendation)}"
     )
     if report.diff_snippet_before is not None or report.diff_snippet_after is not None:
         body += (
-            f"\n\n[red]- Before:[/red] {report.diff_snippet_before or ''}\n"
-            f"[green]+ After:[/green]  {report.diff_snippet_after or ''}"
+            f"\n\n[red]- Before:[/red] {_safe_markup(report.diff_snippet_before or '')}\n"
+            f"[green]+ After:[/green]  {_safe_markup(report.diff_snippet_after or '')}"
         )
     console.print(Panel(body, title=f"kvseam diff #{seq_a} -> #{seq_b}", border_style="yellow"))
 
@@ -578,18 +595,24 @@ def gate_cmd(
     if failures:
         console.print("[bold red]GATE FAILED[/bold red]")
         for msg in failures:
-            console.print(f"  - {msg}")
+            console.print(f"  - {_safe_markup(msg)}")
         culprits = [
             rep for rep in analysis.turn_reports if rep.root_causes != (RootCauseCode.NONE,)
         ]
         for rep in culprits:
             codes = ", ".join(c.value for c in rep.root_causes)
-            console.print(f"  turn #{rep.seq_num}: [{codes}] {rep.summary}")
+            console.print(
+                Text(
+                    f"  turn #{rep.seq_num}: [{sanitize_terminal_text(codes)}] "
+                    f"{sanitize_terminal_text(rep.summary)}"
+                )
+            )
         raise typer.Exit(code=1)
 
     console.print(
         f"[bold green]GATE PASSED[/bold green] "
-        f"(session={analysis.session_id}, prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
+        f"(session={_safe_markup(analysis.session_id)}, "
+        f"prefix_reuse={_fmt_pct(analysis.prefix_reuse_rate)}, "
         f"tool_drift={len(tool_drift_turns)})"
     )
 
@@ -907,8 +930,9 @@ def audit_claude_cmd(
         f"[bold]Files Scanned:[/bold]    {report.files_scanned}\n"
         f"[bold]Events -> Turns:[/bold]  {report.raw_events_seen} raw -> "
         f"{report.deduplicated_turns} deduplicated\n"
-        f"[bold]Pricing As Of:[/bold]    {report.pricing_as_of} (est. input+cache USD only)\n"
-        f"[dim]{report.methodology}[/dim]"
+        f"[bold]Pricing As Of:[/bold]    {_safe_markup(report.pricing_as_of)} "
+        f"(est. input+cache USD only)\n"
+        f"[dim]{_safe_markup(report.methodology)}[/dim]"
     )
     console.print(Panel(summary, title="kvseam audit-claude", border_style="cyan"))
 
@@ -960,8 +984,8 @@ def audit_claude_cmd(
                 else "-"
             )
             sess_table.add_row(
-                sess.session_id,
-                sess.lane,
+                Text(sanitize_terminal_text(sess.session_id)),
+                Text(sanitize_terminal_text(sess.lane)),
                 str(sess.stats.turn_count),
                 _fmt_pct(sess.stats.cache_hit_rate),
                 str(sess.stats.total_prompt_tokens),

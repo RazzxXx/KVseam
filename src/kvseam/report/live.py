@@ -5,12 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from rich.console import Group
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from kvseam.analyzer import analyze_session, simulate_what_if
 from kvseam.models import CapturedTurn, RootCauseCode, TokenCountMode
+from kvseam.report.terminal import sanitize_terminal_text
+
+
+def _safe_markup(value: str) -> str:
+    return rich_escape(sanitize_terminal_text(value))
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -66,8 +72,8 @@ def render_live_dashboard(
     mode_str = " ".join(mode_flags) if mode_flags else "[dim]PASSTHROUGH[/dim]"
 
     hdr_text = (
-        f"[bold]Session:[/bold] {analysis.session_id}   "
-        f"[bold]Target:[/bold] {target_label}   "
+        f"[bold]Session:[/bold] {_safe_markup(analysis.session_id)}   "
+        f"[bold]Target:[/bold] {_safe_markup(target_label)}   "
         f"[bold]Mode:[/bold] {mode_str}\n"
         f"[bold]Tokens:[/bold]  {_token_provenance_label(ordered)}   "
         f"[bold]Block Size:[/bold] {block_size} tok"
@@ -127,11 +133,11 @@ def render_live_dashboard(
                 flags.append("[fail-open]")
             turns_table.add_row(
                 str(turn.seq_num),
-                Text(turn.model or "-"),
+                Text(sanitize_terminal_text(turn.model or "-")),
                 _fmt_ms(turn.ttft_ms),
                 f"{c_str}/{p_str}",
-                Text(cause_str),
-                Text(" ".join(flags) or "-"),
+                Text(sanitize_terminal_text(cause_str)),
+                Text(sanitize_terminal_text(" ".join(flags) or "-")),
             )
     turns_panel = Panel(turns_table, title=f"Recent Turns (last {max_rows})", border_style="white")
 
@@ -140,10 +146,13 @@ def render_live_dashboard(
         latest = flagged[-1]
         codes = ", ".join(c.value for c in latest.root_causes)
         alert_body = Text()
-        alert_body.append(f"Turn #{latest.seq_num} [{codes}]: ", style="bold yellow")
-        alert_body.append(f"{latest.summary}\n")
+        alert_body.append(
+            f"Turn #{latest.seq_num} [{sanitize_terminal_text(codes)}]: ",
+            style="bold yellow",
+        )
+        alert_body.append(f"{sanitize_terminal_text(latest.summary)}\n")
         alert_body.append("Fix: ", style="bold green")
-        alert_body.append(latest.recommendation)
+        alert_body.append(sanitize_terminal_text(latest.recommendation))
         alert_panel = Panel(alert_body, title="Latest Root-Cause Alert", border_style="yellow")
     else:
         alert_panel = Panel(
