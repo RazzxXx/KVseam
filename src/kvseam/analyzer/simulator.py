@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from kvseam.analyzer.diagnostics import analyze_session, strip_volatile_patterns
+from kvseam.analyzer.diagnostics import SessionAnalysis, analyze_session, strip_volatile_patterns
 from kvseam.analyzer.pricing import ModelPricing, calculate_turn_input_cost_usd, resolve_pricing
 from kvseam.models import (
     CapturedTurn,
@@ -230,6 +230,73 @@ def _simulate_ttl_5m_vs_1h(
     )
 
 
+_PAYLOAD_INDEPENDENT_EVICTIONS = frozenset(
+    {
+        RootCauseCode.CACHE_TTL_EXPIRED,
+        RootCauseCode.INTERLEAVED_REQUEST_EVICTION,
+        RootCauseCode.MODEL_SWITCH,
+        RootCauseCode.PARALLEL_COLD_RACE,
+        RootCauseCode.MODEL_UNLOADED_EVICTION,
+        RootCauseCode.RUNNER_OPTIONS_DRIFT,
+    }
+)
+
+
+def _sanitize_counterfactual_telemetry(
+    original_turns: Sequence[CapturedTurn],
+    transformed_turns: Sequence[CapturedTurn],
+    baseline: SessionAnalysis,
+) -> list[CapturedTurn]:
+    """Clear stale cache telemetry on counterfactual turns affected by payload repairs.
+
+    Preserves telemetry untouched for turns whose baseline root cause is a
+    payload-independent eviction so the simulator never invents impossible hits.
+    Never mutates the input turn or telemetry objects.
+    """
+    repaired_seqs: set[int] = set()
+    for orig, new in zip(original_turns, transformed_turns, strict=True):
+        orig_norm = orig.normalized_payload
+        new_norm = new.normalized_payload
+        if orig_norm is None or new_norm is None:
+            continue
+        if (
+            orig_norm.prefix_hash != new_norm.prefix_hash
+            or orig_norm.raw_prefix_bytes != new_norm.raw_prefix_bytes
+        ):
+            repaired_seqs.add(orig.seq_num)
+
+    if not repaired_seqs:
+        return list(transformed_turns)
+
+    reports_by_seq = {rep.seq_num: rep for rep in baseline.turn_reports}
+    sanitized: list[CapturedTurn] = []
+    for idx, turn in enumerate(transformed_turns):
+        rep = reports_by_seq.get(turn.seq_num)
+        if rep is None:
+            sanitized.append(turn)
+            continue
+        if any(cause in _PAYLOAD_INDEPENDENT_EVICTIONS for cause in rep.root_causes):
+            sanitized.append(turn)
+            continue
+        ref_seq = (
+            rep.compared_to_seq_num
+            if rep.compared_to_seq_num is not None
+            else (original_turns[idx - 1].seq_num if idx > 0 else None)
+        )
+        if turn.seq_num in repaired_seqs or (ref_seq is not None and ref_seq in repaired_seqs):
+            cleared_tel = replace(
+                turn.telemetry,
+                cached_tokens=None,
+                cache_creation_tokens=None,
+                cache_creation_5m_tokens=None,
+                cache_creation_1h_tokens=None,
+            )
+            sanitized.append(replace(turn, telemetry=cleared_tel))
+        else:
+            sanitized.append(turn)
+    return sanitized
+
+
 def _transform_turns(
     turns: Sequence[CapturedTurn],
     *,
@@ -342,6 +409,7 @@ def simulate_what_if(
             canonicalize_schemas=do_canon,
             stabilize_system=do_stab,
         )
+        sim_turns = _sanitize_counterfactual_telemetry(ordered, sim_turns, baseline)
         sim_analysis = analyze_session(
             sim_turns,
             session_id=session_id,
@@ -369,6 +437,7 @@ def simulate_what_if(
         canonicalize_schemas=True,
         stabilize_system=True,
     )
+    combined_turns = _sanitize_counterfactual_telemetry(ordered, combined_turns, baseline)
     combined = analyze_session(
         combined_turns,
         session_id=session_id,
@@ -398,8 +467,6 @@ def simulate_what_if(
     if pricing is not None:
         unit = pricing.input_per_mtok_usd / 1_000_000.0
         read_unit = unit * pricing.cache_read_multiplier
-        total_prompt = sum(_turn_prompt_tokens(t) for t in ordered)
-        cached_sim = combined.reused_prefix_tokens
         actual_cost_sum = 0.0
         turns_by_seq = {t.seq_num: t for t in ordered}
         for idx, turn in enumerate(ordered):
@@ -441,10 +508,11 @@ def simulate_what_if(
                     max(0, turn_prompt - turn_reused) * unit + turn_reused * read_unit
                 )
         est_actual_cost = round(actual_cost_sum, 6)
-        est_sim_cost = round(max(0, total_prompt - cached_sim) * unit + cached_sim * read_unit, 6)
+        raw_savings = min(est_actual_cost, max(0.0, tokens_rescued * (unit - read_unit)))
+        est_savings = round(raw_savings, 6)
+        est_sim_cost = round(max(0.0, est_actual_cost - est_savings), 6)
         wasted_plus_evicted = baseline.wasted_recompute_tokens + baseline.total_evicted_tokens
         est_wasted_cost = round(wasted_plus_evicted * (unit - read_unit), 6)
-        est_savings = round(max(0.0, tokens_rescued * (unit - read_unit)), 6)
 
     return SimulationReport(
         session_id=baseline.session_id,
