@@ -1065,13 +1065,25 @@ def extract_response_telemetry(body: bytes, provider: ProviderFormat) -> CacheTe
     return None
 
 
+_DEFAULT_MAX_SSE_BUFFER_BYTES = 1024 * 1024
+
+
 class SSETelemetryAccumulator:
     """Incremental parser for SSE and NDJSON streams extracting TTFT signals and usage."""
 
-    def __init__(self, provider: ProviderFormat) -> None:
+    def __init__(
+        self,
+        provider: ProviderFormat,
+        *,
+        max_buffer_bytes: int = _DEFAULT_MAX_SSE_BUFFER_BYTES,
+    ) -> None:
         self._provider = provider
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
+        self._buffer_bytes = 0
+        self._max_buffer_bytes = max(1, max_buffer_bytes)
+        self._discarding_oversized_line = False
+        self._buffer_overflowed = False
         self._current_event: str | None = None
 
         self._has_metrics = False
@@ -1086,30 +1098,75 @@ class SSETelemetryAccumulator:
         self._prompt_eval_duration_ms: float | None = None
         self._raw_events: dict[str, Any] = {}
 
+    @property
+    def buffer_overflowed(self) -> bool:
+        """Return True if an oversized line exceeded the buffer cap and was discarded."""
+        return self._buffer_overflowed
+
     def feed(self, chunk: bytes) -> bool:
         """Feed a raw network chunk and return True if it contains generation content."""
         if not chunk:
             return False
         text = self._decoder.decode(chunk, final=False)
-        self._buffer += text
         found_content = False
+        start = 0
 
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
+        while True:
+            nl = text.find("\n", start)
+            if nl == -1:
+                break
+            seg = text[start:nl]
+            start = nl + 1
+            if self._discarding_oversized_line:
+                self._discarding_oversized_line = False
+                continue
+            seg_bytes = len(seg.encode("utf-8"))
+            if self._buffer_bytes + seg_bytes > self._max_buffer_bytes:
+                self._buffer = ""
+                self._buffer_bytes = 0
+                self._buffer_overflowed = True
+                continue
+            line = self._buffer + seg
+            self._buffer = ""
+            self._buffer_bytes = 0
             if line.endswith("\r"):
                 line = line[:-1]
             if self._process_line(line):
                 found_content = True
+
+        tail = text[start:]
+        if tail and not self._discarding_oversized_line:
+            tail_bytes = len(tail.encode("utf-8"))
+            if self._buffer_bytes + tail_bytes > self._max_buffer_bytes:
+                self._buffer = ""
+                self._buffer_bytes = 0
+                self._discarding_oversized_line = True
+                self._buffer_overflowed = True
+            else:
+                self._buffer += tail
+                self._buffer_bytes += tail_bytes
         return found_content
 
     def finalize(self) -> CacheTelemetry | None:
         """Flush any buffered tail and return consolidated backend telemetry."""
         tail = self._decoder.decode(b"", final=True)
-        if tail:
-            self._buffer += tail
+        if self._discarding_oversized_line:
+            self._buffer = ""
+            self._buffer_bytes = 0
+            self._discarding_oversized_line = False
+        elif tail:
+            tail_bytes = len(tail.encode("utf-8"))
+            if self._buffer_bytes + tail_bytes > self._max_buffer_bytes:
+                self._buffer = ""
+                self._buffer_bytes = 0
+                self._buffer_overflowed = True
+            else:
+                self._buffer += tail
+                self._buffer_bytes += tail_bytes
         if self._buffer:
             line = self._buffer.rstrip("\r")
             self._buffer = ""
+            self._buffer_bytes = 0
             self._process_line(line)
 
         if not self._has_metrics:

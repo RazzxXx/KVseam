@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import io
 import json
 import re
@@ -787,3 +788,251 @@ async def test_proxy_sanitizes_banner_502_and_expanded_query_params(tmp_path: Pa
     raw_db = _sqlite_all_bytes(db_file)
     for val in (b"P1", b"P2", b"J3", b"B4", b"A5", b"S6", b"S7", b"X8", b"C9", b"SE10"):
         assert val not in raw_db
+
+
+class _FaultyAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(
+        self,
+        chunks: list[bytes],
+        *,
+        error: BaseException | None = None,
+        started_event: asyncio.Event | None = None,
+        release_event: asyncio.Event | None = None,
+    ) -> None:
+        self._chunks = chunks
+        self._error = error
+        self._started_event = started_event
+        self._release_event = release_event
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        if self._started_event is not None:
+            self._started_event.set()
+        if self._release_event is not None:
+            await self._release_event.wait()
+        if self._error is not None:
+            raise self._error
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_proxy_sse_midstream_errors_and_cancellation_persisted(tmp_path: Path) -> None:
+    sse_first = b'data: {"choices":[{"delta":{"content":"part1"}}]}\n\n'
+    cases = [
+        ("proto", httpx.RemoteProtocolError("peer reset"), "stream_error:RemoteProtocolError"),
+        ("timeout", httpx.ReadTimeout("timed out"), "stream_timeout:ReadTimeout"),
+    ]
+    for label, exc, expected_err in cases:
+        db_file = tmp_path / f"sse_{label}.sqlite"
+
+        def _handler(
+            _request: httpx.Request,
+            *,
+            _exc: BaseException = exc,
+        ) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FaultyAsyncByteStream([sse_first], error=_exc),
+            )
+
+        proxy_app = create_proxy_app(
+            ProxyConfig(upstream_url="http://mock.local", db_path=db_file, session_id=label),
+            transport=httpx.MockTransport(_handler),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+        ) as client:
+            with pytest.raises(type(exc)):
+                await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gpt-4o-mini",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+
+        with SessionStore(db_file) as store:
+            turns = store.list_turns(label)
+            assert len(turns) == 1
+            assert turns[0].proxy_error is not None
+            assert expected_err in turns[0].proxy_error
+
+    # Real mid-stream task cancellation must still persist via asyncio.shield
+    cancel_db = tmp_path / "sse_cancel.sqlite"
+    started = asyncio.Event()
+    never_release = asyncio.Event()
+
+    def _cancel_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FaultyAsyncByteStream(
+                [sse_first],
+                started_event=started,
+                release_event=never_release,
+            ),
+        )
+
+    cancel_app = create_proxy_app(
+        ProxyConfig(upstream_url="http://mock.local", db_path=cancel_db, session_id="cancel"),
+        transport=httpx.MockTransport(_cancel_handler),
+    )
+
+    async def _run_raw_sse_and_cancel() -> None:
+        body = json.dumps(
+            {
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode("utf-8")
+        scope: dict[str, object] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"proxy.local"),
+                (b"content-type", b"application/json"),
+            ],
+            "server": ("proxy.local", 80),
+        }
+        sent = False
+        keep_open = asyncio.Event()
+
+        async def receive() -> dict[str, object]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await keep_open.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(_message: dict[str, object]) -> None:
+            return None
+
+        await cancel_app(scope, receive, send)
+
+    task = asyncio.create_task(_run_raw_sse_and_cancel())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Allow shielded background persist task to finish writing to SQLite.
+    for _ in range(50):
+        if cancel_db.exists():
+            with SessionStore(cancel_db) as store:
+                turns = store.list_turns("cancel")
+                if turns:
+                    break
+        await asyncio.sleep(0.02)
+
+    with SessionStore(cancel_db) as store:
+        turns = store.list_turns("cancel")
+        assert len(turns) == 1
+        assert turns[0].proxy_error is not None
+        assert "stream_cancelled:CancelledError" in turns[0].proxy_error
+
+
+async def test_proxy_max_capture_bytes_and_gzip_bomb_passthrough(tmp_path: Path) -> None:
+    cap = 1024
+    # 1. Oversized request body (> max_capture_bytes) forwarded intact, truncated in SQLite.
+    req_db = tmp_path / "req_cap.sqlite"
+    received_bodies: list[bytes] = []
+
+    async def _echo_handler(request: httpx.Request) -> httpx.Response:
+        received_bodies.append(await request.aread())
+        return httpx.Response(200, json={"ok": True, "usage": {"prompt_tokens": 10}})
+
+    req_app = create_proxy_app(
+        ProxyConfig(
+            upstream_url="http://mock.local",
+            db_path=req_db,
+            session_id="req-cap",
+            max_capture_bytes=cap,
+        ),
+        transport=httpx.MockTransport(_echo_handler),
+    )
+    large_req = json.dumps(
+        {"model": "gpt-4o", "messages": [{"role": "user", "content": "A" * 4096}]}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=req_app), base_url="http://proxy.local"
+    ) as client:
+        r_req = await client.post(
+            "/v1/chat/completions",
+            content=large_req.encode("utf-8"),
+            headers={"content-type": "application/json"},
+        )
+        assert r_req.status_code == 200
+    assert received_bodies == [large_req.encode("utf-8")]
+    with SessionStore(req_db) as store:
+        turn = store.list_turns("req-cap")[0]
+        assert json.loads(turn.request_raw_json)["truncated"] is True
+        assert turn.proxy_error is not None
+        assert "request_too_large" in turn.proxy_error
+    assert b"A" * 1024 not in _sqlite_all_bytes(req_db)
+
+    # 2. Oversized non-streaming response & gzip decompression bomb (> max_capture_bytes).
+    resp_db = tmp_path / "resp_cap.sqlite"
+    large_payload = json.dumps({"text": "Z" * 16384}).encode("utf-8")
+    gzipped = gzip.compress(large_payload)
+    assert len(gzipped) < cap < len(large_payload)
+
+    def _resp_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("x-mode") == "gzip":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json", "content-encoding": "gzip"},
+                stream=_FaultyAsyncByteStream([gzipped]),
+            )
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "application/json",
+                "content-length": str(len(large_payload)),
+            },
+            stream=_FaultyAsyncByteStream([large_payload]),
+        )
+
+    resp_app = create_proxy_app(
+        ProxyConfig(
+            upstream_url="http://mock.local",
+            db_path=resp_db,
+            session_id="resp-cap",
+            max_capture_bytes=cap,
+        ),
+        transport=httpx.MockTransport(_resp_handler),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=resp_app), base_url="http://proxy.local"
+    ) as client:
+        r_plain = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        r_gzip = await client.post(
+            "/v1/chat/completions",
+            headers={"x-mode": "gzip"},
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_plain.status_code == 200
+        assert r_plain.content == large_payload
+        assert r_gzip.status_code == 200
+        assert r_gzip.content == large_payload
+
+    with SessionStore(resp_db) as store:
+        turns = store.list_turns("resp-cap")
+        assert len(turns) == 2
+        for turn in turns:
+            assert turn.proxy_error is not None
+            assert "response_too_large" in turn.proxy_error

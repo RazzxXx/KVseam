@@ -24,6 +24,7 @@ class ProxyConfig:
     redact: bool = False
     heal_volatile_system: bool = False
     pin_cache_key: str | None = None
+    max_capture_bytes: int = 4 * 1024 * 1024
 
 
 __all__ = ["ProxyConfig"]

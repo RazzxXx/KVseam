@@ -7,7 +7,7 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
@@ -25,6 +25,7 @@ from kvseam.models import (
     NormalizedPayload,
     ProviderFormat,
     SSETelemetryAccumulator,
+    canonical_json,
     count_tokens,
     detect_provider,
     extract_response_telemetry,
@@ -254,6 +255,44 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _parse_content_length(headers: Mapping[str, str]) -> int | None:
+    raw = headers.get("content-length")
+    if raw is None:
+        return None
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _truncated_request_json(max_capture_bytes: int) -> str:
+    return canonical_json(
+        {
+            "truncated": True,
+            "reason": "max_capture_bytes_exceeded",
+            "max_capture_bytes": max_capture_bytes,
+        }
+    )
+
+
+async def _replay_chunks(
+    prefix: list[bytes],
+    first_extra: bytes,
+    rest: AsyncIterator[bytes],
+) -> AsyncIterator[bytes]:
+    buffered = list(prefix)
+    prefix.clear()
+    for part in buffered:
+        if part:
+            yield part
+    if first_extra:
+        yield first_extra
+    async for more in rest:
+        if more:
+            yield more
+
+
 def _fallback_telemetry(
     raw_body: bytes,
     normalized: NormalizedPayload | None,
@@ -290,6 +329,23 @@ class _ProxyRuntime:
         self._owns_client = http_client is None
         self._transport = transport
         self._session_ready = False
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+
+    def track_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def shield_run(self, coro: Coroutine[Any, Any, Any]) -> None:
+        task = self.track_task(coro)
+        with suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+
+    async def shield_close(self, resp: httpx.Response) -> None:
+        task = self.track_task(resp.aclose())
+        with suppress(Exception, asyncio.CancelledError):
+            await asyncio.shield(task)
 
     def get_store(self) -> tuple[SessionStore | None, str | None]:
         if self._store is None:
@@ -321,6 +377,9 @@ class _ProxyRuntime:
         return self._client
 
     async def aclose(self) -> None:
+        if self._background_tasks:
+            pending = list(self._background_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
         if self._owns_client and self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -375,6 +434,7 @@ def create_proxy_app(
         proxy_errors: list[str],
         healed: bool = False,
         heal_actions: tuple[str, ...] = (),
+        request_truncated: bool = False,
     ) -> None:
         final_telemetry = telemetry
         if final_telemetry is None:
@@ -404,7 +464,11 @@ def create_proxy_app(
                 stored_normalized = None
                 stored_error = f"redact_failed:{type(exc).__name__}"
         else:
-            stored_raw_json = raw_body.decode("utf-8", errors="replace")
+            stored_raw_json = (
+                _truncated_request_json(config.max_capture_bytes)
+                if request_truncated
+                else raw_body.decode("utf-8", errors="replace")
+            )
             stored_normalized = normalized
             stored_error = _redact_secret_text("; ".join(proxy_errors)) if proxy_errors else None
 
@@ -455,54 +519,90 @@ def create_proxy_app(
                 status_code=400,
             )
         stored_endpoint = _sanitize_endpoint_for_storage(endpoint, query, redact_all=config.redact)
-        raw_body = await request.body()
         req_headers = _filter_headers(request.headers)
         is_post = request.method.upper() == "POST"
+        max_capture = max(1, config.max_capture_bytes)
 
         normalized: NormalizedPayload | None = None
         provider = ProviderFormat.UNKNOWN
         model = ""
         proxy_errors: list[str] = []
-        outbound_body = raw_body
+        raw_body = b""
+        outbound_body = b""
+        outbound_content: bytes | AsyncIterator[bytes] | None = None
+        request_truncated = False
         healed = False
         heal_actions: tuple[str, ...] = ()
 
-        if is_post and (config.heal or config.heal_volatile_system or config.pin_cache_key):
-            try:
-                heal_res = heal_request_body(
-                    raw_body,
-                    endpoint=endpoint,
-                    heal_volatile_system=config.heal_volatile_system,
-                    pin_cache_key=config.pin_cache_key,
-                )
-                if heal_res.healed:
-                    outbound_body = heal_res.body
-                    healed = True
-                heal_actions = heal_res.actions
-            except Exception as exc:
-                proxy_errors.append(f"heal:{type(exc).__name__}: {exc}")
+        req_content_length = _parse_content_length(request.headers)
+        if req_content_length is not None and req_content_length > max_capture:
+            request_truncated = True
+            proxy_errors.append(
+                f"request_too_large:CaptureLimitExceeded: exceeded max_capture_bytes={max_capture}"
+            )
+            outbound_content = request.stream()
+        else:
+            req_chunks: list[bytes] = []
+            req_total = 0
+            req_stream = request.stream()
+            async for chunk in req_stream:
+                if not chunk:
+                    continue
+                if req_total + len(chunk) > max_capture:
+                    request_truncated = True
+                    proxy_errors.append(
+                        "request_too_large:CaptureLimitExceeded: "
+                        f"exceeded max_capture_bytes={max_capture}"
+                    )
+                    outbound_content = _replay_chunks(req_chunks, chunk, req_stream)
+                    break
+                req_chunks.append(chunk)
+                req_total += len(chunk)
+            if not request_truncated:
+                raw_body = b"".join(req_chunks)
                 outbound_body = raw_body
-                healed = False
-                heal_actions = ()
 
-        if is_post:
-            try:
-                normalized = parse_request_payload(outbound_body, endpoint=endpoint)
-                provider = normalized.provider
-                model = normalized.model
-            except Exception as exc:
-                proxy_errors.append(f"parse_request:{type(exc).__name__}: {exc}")
+        if request_truncated:
+            with suppress(Exception):
+                provider = detect_provider(endpoint)
+        else:
+            if is_post and (config.heal or config.heal_volatile_system or config.pin_cache_key):
                 try:
-                    provider = detect_provider(endpoint)
-                except Exception:
-                    provider = ProviderFormat.UNKNOWN
+                    heal_res = heal_request_body(
+                        raw_body,
+                        endpoint=endpoint,
+                        heal_volatile_system=config.heal_volatile_system,
+                        pin_cache_key=config.pin_cache_key,
+                    )
+                    if heal_res.healed:
+                        outbound_body = heal_res.body
+                        healed = True
+                    heal_actions = heal_res.actions
+                except Exception as exc:
+                    proxy_errors.append(f"heal:{type(exc).__name__}: {exc}")
+                    outbound_body = raw_body
+                    healed = False
+                    heal_actions = ()
+
+            if is_post:
+                try:
+                    normalized = parse_request_payload(outbound_body, endpoint=endpoint)
+                    provider = normalized.provider
+                    model = normalized.model
+                except Exception as exc:
+                    proxy_errors.append(f"parse_request:{type(exc).__name__}: {exc}")
+                    try:
+                        provider = detect_provider(endpoint)
+                    except Exception:
+                        provider = ProviderFormat.UNKNOWN
+            outbound_content = outbound_body if outbound_body else None
 
         client = runtime.get_client()
         upstream_req = client.build_request(
             method=request.method,
             url=target_url,
             headers=req_headers,
-            content=outbound_body if outbound_body else None,
+            content=outbound_content,
         )
 
         start_perf = time.perf_counter()
@@ -517,17 +617,15 @@ def create_proxy_app(
                 status_code=502,
             )
 
-        content_type = upstream_resp.headers.get("content-type", "")
-        if _is_streaming_response(content_type):
-            has_content_encoding = "content-encoding" in upstream_resp.headers
-            resp_headers = _filter_headers(
-                upstream_resp.headers,
-                drop_content_encoding=has_content_encoding,
-            )
-
+        def _make_passthrough_stream(
+            chunk_iter: AsyncIterator[bytes],
+            *,
+            streamed_flag: bool,
+            capture_sse: bool,
+        ) -> AsyncIterator[bytes]:
             async def _stream_body() -> AsyncIterator[bytes]:
                 accumulator: SSETelemetryAccumulator | None = None
-                if is_post:
+                if capture_sse and is_post:
                     try:
                         accumulator = SSETelemetryAccumulator(provider)
                     except Exception as exc:
@@ -535,11 +633,6 @@ def create_proxy_app(
 
                 first_chunk_ms: float | None = None
                 content_ttft_ms: float | None = None
-                chunk_iter = (
-                    upstream_resp.aiter_bytes()
-                    if has_content_encoding
-                    else upstream_resp.aiter_raw()
-                )
                 try:
                     async for chunk in chunk_iter:
                         if chunk:
@@ -554,9 +647,25 @@ def create_proxy_app(
                                     proxy_errors.append(f"sse_feed:{type(exc).__name__}: {exc}")
                                     accumulator = None
                         yield chunk
+                except httpx.TimeoutException as exc:
+                    proxy_errors.append(f"stream_timeout:{type(exc).__name__}: {exc}")
+                    raise
+                except (httpx.StreamError, httpx.TransportError) as exc:
+                    proxy_errors.append(f"stream_error:{type(exc).__name__}: {exc}")
+                    raise
+                except asyncio.CancelledError:
+                    proxy_errors.append(
+                        "stream_cancelled:CancelledError: stream cancelled before completion"
+                    )
+                    raise
+                except GeneratorExit:
+                    proxy_errors.append(
+                        "stream_cancelled:GeneratorExit: consumer closed stream early"
+                    )
+                    raise
                 finally:
                     total_ms = (time.perf_counter() - start_perf) * 1000.0
-                    await upstream_resp.aclose()
+                    await runtime.shield_close(upstream_resp)
                     if is_post:
                         telemetry: CacheTelemetry | None = None
                         if accumulator is not None:
@@ -567,35 +676,179 @@ def create_proxy_app(
                         effective_ttft = (
                             content_ttft_ms if content_ttft_ms is not None else first_chunk_ms
                         )
-                        await _persist_turn(
-                            endpoint=stored_endpoint,
-                            raw_body=outbound_body,
-                            normalized=normalized,
-                            provider=provider,
-                            model=model,
-                            ttft_ms=effective_ttft,
-                            total_latency_ms=total_ms,
-                            status_code=upstream_resp.status_code,
-                            streamed=True,
-                            telemetry=telemetry,
-                            proxy_errors=proxy_errors,
-                            healed=healed,
-                            heal_actions=heal_actions,
+                        await runtime.shield_run(
+                            _persist_turn(
+                                endpoint=stored_endpoint,
+                                raw_body=outbound_body,
+                                normalized=normalized,
+                                provider=provider,
+                                model=model,
+                                ttft_ms=effective_ttft,
+                                total_latency_ms=total_ms,
+                                status_code=upstream_resp.status_code,
+                                streamed=streamed_flag,
+                                telemetry=telemetry,
+                                proxy_errors=proxy_errors,
+                                healed=healed,
+                                heal_actions=heal_actions,
+                                request_truncated=request_truncated,
+                            )
                         )
 
+            return _stream_body()
+
+        content_type = upstream_resp.headers.get("content-type", "")
+        if _is_streaming_response(content_type):
+            has_content_encoding = "content-encoding" in upstream_resp.headers
+            resp_headers = _filter_headers(
+                upstream_resp.headers,
+                drop_content_encoding=has_content_encoding,
+            )
+            chunk_iter = (
+                upstream_resp.aiter_bytes() if has_content_encoding else upstream_resp.aiter_raw()
+            )
             return StreamingResponse(
-                _stream_body(),
+                _make_passthrough_stream(chunk_iter, streamed_flag=True, capture_sse=True),
                 status_code=upstream_resp.status_code,
                 headers=resp_headers,
             )
 
-        # Non-streaming path: record header arrival as TTFT, then read full body.
+        # Non-streaming path: enforce response capture cap and decompression bomb guard.
         ttft_ms = (time.perf_counter() - start_perf) * 1000.0
+        resp_content_length = _parse_content_length(upstream_resp.headers)
+        if resp_content_length is not None and resp_content_length > max_capture:
+            proxy_errors.append(
+                f"response_too_large:CaptureLimitExceeded: exceeded max_capture_bytes={max_capture}"
+            )
+            use_bytes = upstream_resp.is_stream_consumed
+            resp_headers = _filter_headers(upstream_resp.headers, drop_content_encoding=use_bytes)
+            oversized_iter = upstream_resp.aiter_bytes() if use_bytes else upstream_resp.aiter_raw()
+            return StreamingResponse(
+                _make_passthrough_stream(
+                    oversized_iter,
+                    streamed_flag=False,
+                    capture_sse=False,
+                ),
+                status_code=upstream_resp.status_code,
+                headers=resp_headers,
+            )
+
+        resp_chunks: list[bytes] = []
+        resp_len = 0
+        resp_iter = upstream_resp.aiter_bytes(chunk_size=min(65536, max(1024, max_capture)))
         try:
-            resp_body = await upstream_resp.aread()
-        finally:
+            async for chunk in resp_iter:
+                if not chunk:
+                    continue
+                if resp_len + len(chunk) > max_capture:
+                    proxy_errors.append(
+                        "response_too_large:CaptureLimitExceeded: "
+                        f"exceeded max_capture_bytes={max_capture}"
+                    )
+                    resp_headers = _filter_headers(
+                        upstream_resp.headers, drop_content_encoding=True
+                    )
+                    return StreamingResponse(
+                        _make_passthrough_stream(
+                            _replay_chunks(resp_chunks, chunk, resp_iter),
+                            streamed_flag=False,
+                            capture_sse=False,
+                        ),
+                        status_code=upstream_resp.status_code,
+                        headers=resp_headers,
+                    )
+                resp_chunks.append(chunk)
+                resp_len += len(chunk)
+        except httpx.TimeoutException as exc:
             total_ms = (time.perf_counter() - start_perf) * 1000.0
-            await upstream_resp.aclose()
+            proxy_errors.append(f"stream_timeout:{type(exc).__name__}: {exc}")
+            await runtime.shield_close(upstream_resp)
+            if is_post:
+                await runtime.shield_run(
+                    _persist_turn(
+                        endpoint=stored_endpoint,
+                        raw_body=outbound_body,
+                        normalized=normalized,
+                        provider=provider,
+                        model=model,
+                        ttft_ms=ttft_ms,
+                        total_latency_ms=total_ms,
+                        status_code=upstream_resp.status_code,
+                        streamed=False,
+                        telemetry=None,
+                        proxy_errors=proxy_errors,
+                        healed=healed,
+                        heal_actions=heal_actions,
+                        request_truncated=request_truncated,
+                    )
+                )
+            return JSONResponse(
+                {
+                    "error": "upstream_unavailable",
+                    "detail": _redact_secret_text(str(exc), redact_all_query=config.redact),
+                },
+                status_code=502,
+            )
+        except (httpx.StreamError, httpx.TransportError) as exc:
+            total_ms = (time.perf_counter() - start_perf) * 1000.0
+            proxy_errors.append(f"stream_error:{type(exc).__name__}: {exc}")
+            await runtime.shield_close(upstream_resp)
+            if is_post:
+                await runtime.shield_run(
+                    _persist_turn(
+                        endpoint=stored_endpoint,
+                        raw_body=outbound_body,
+                        normalized=normalized,
+                        provider=provider,
+                        model=model,
+                        ttft_ms=ttft_ms,
+                        total_latency_ms=total_ms,
+                        status_code=upstream_resp.status_code,
+                        streamed=False,
+                        telemetry=None,
+                        proxy_errors=proxy_errors,
+                        healed=healed,
+                        heal_actions=heal_actions,
+                        request_truncated=request_truncated,
+                    )
+                )
+            return JSONResponse(
+                {
+                    "error": "upstream_unavailable",
+                    "detail": _redact_secret_text(str(exc), redact_all_query=config.redact),
+                },
+                status_code=502,
+            )
+        except asyncio.CancelledError:
+            total_ms = (time.perf_counter() - start_perf) * 1000.0
+            proxy_errors.append(
+                "stream_cancelled:CancelledError: response cancelled before completion"
+            )
+            await runtime.shield_close(upstream_resp)
+            if is_post:
+                await runtime.shield_run(
+                    _persist_turn(
+                        endpoint=stored_endpoint,
+                        raw_body=outbound_body,
+                        normalized=normalized,
+                        provider=provider,
+                        model=model,
+                        ttft_ms=ttft_ms,
+                        total_latency_ms=total_ms,
+                        status_code=upstream_resp.status_code,
+                        streamed=False,
+                        telemetry=None,
+                        proxy_errors=proxy_errors,
+                        healed=healed,
+                        heal_actions=heal_actions,
+                        request_truncated=request_truncated,
+                    )
+                )
+            raise
+
+        total_ms = (time.perf_counter() - start_perf) * 1000.0
+        await runtime.shield_close(upstream_resp)
+        resp_body = b"".join(resp_chunks)
 
         if is_post:
             telemetry = None
@@ -603,20 +856,23 @@ def create_proxy_app(
                 telemetry = extract_response_telemetry(resp_body, provider)
             except Exception as exc:
                 proxy_errors.append(f"extract_telemetry:{type(exc).__name__}: {exc}")
-            await _persist_turn(
-                endpoint=stored_endpoint,
-                raw_body=outbound_body,
-                normalized=normalized,
-                provider=provider,
-                model=model,
-                ttft_ms=ttft_ms,
-                total_latency_ms=total_ms,
-                status_code=upstream_resp.status_code,
-                streamed=False,
-                telemetry=telemetry,
-                proxy_errors=proxy_errors,
-                healed=healed,
-                heal_actions=heal_actions,
+            await runtime.shield_run(
+                _persist_turn(
+                    endpoint=stored_endpoint,
+                    raw_body=outbound_body,
+                    normalized=normalized,
+                    provider=provider,
+                    model=model,
+                    ttft_ms=ttft_ms,
+                    total_latency_ms=total_ms,
+                    status_code=upstream_resp.status_code,
+                    streamed=False,
+                    telemetry=telemetry,
+                    proxy_errors=proxy_errors,
+                    healed=healed,
+                    heal_actions=heal_actions,
+                    request_truncated=request_truncated,
+                )
             )
 
         resp_headers = _filter_headers(upstream_resp.headers, drop_content_encoding=True)
