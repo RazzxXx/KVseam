@@ -230,3 +230,142 @@ async def test_proxy_heal_rescues_cache_and_remains_fail_open(
         assert turns[2].healed is False
         assert turns[2].proxy_error is not None
         assert "healer boom" in turns[2].proxy_error
+
+
+async def test_proxy_surgical_healer_does_not_mutate_tools_and_preserves_static_text(
+    tmp_path: Path,
+) -> None:
+    unsorted_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "zeta",
+                "description": "Z",
+                "parameters": {
+                    "properties": {"b": {"type": "string"}, "a": {"type": "string"}},
+                    "type": "object",
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "alpha",
+                "description": "A",
+                "parameters": {"type": "object"},
+            },
+        },
+    ]
+
+    # Single-paragraph volatile label stabilization must preserve static step/date values.
+    sys_prompt = (
+        "Follow step 2 using API 2024-10-22. "
+        "Request timestamp: 2026-12-27T00:01:05Z. Request-ID: req_abc."
+    )
+    expected_sys = (
+        "Follow step 2 using API 2024-10-22. Request timestamp: <TIMESTAMP>. Request-ID: <ID>."
+    )
+    raw_once = json.dumps(
+        {
+            "model": "gpt-4o",
+            "tools": unsorted_tools,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": "hi"},
+            ],
+        }
+    ).encode("utf-8")
+    res_once = heal_request_body(
+        raw_once,
+        endpoint="/v1/chat/completions",
+        heal_tools=False,
+        heal_volatile_system=True,
+    )
+    assert res_once.healed is True
+    assert res_once.actions == ("stabilized_volatile_system",)
+    out_once = json.loads(res_once.body.decode("utf-8"))
+    assert out_once["messages"][0]["content"] == expected_sys
+    assert [t["function"]["name"] for t in out_once["tools"]] == ["zeta", "alpha"]
+    assert list(out_once["tools"][0]["function"]["parameters"]["properties"].keys()) == ["b", "a"]
+
+    # Idempotent on second pass
+    res_twice = heal_request_body(
+        res_once.body,
+        endpoint="/v1/chat/completions",
+        heal_tools=False,
+        heal_volatile_system=True,
+    )
+    assert res_twice.healed is False
+    assert res_twice.actions == ()
+
+    # Proxy E2E: --pin-cache-key alone must NOT mutate tools[]
+    upstream_app, state = create_mock_upstream(block_size=16)
+    db_pin = tmp_path / "pin_only.sqlite"
+    pin_app = create_proxy_app(
+        ProxyConfig(
+            upstream_url="http://mock.local",
+            db_path=db_pin,
+            session_id="pin-only",
+            heal=False,
+            pin_cache_key="pinned-lane",
+        ),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=pin_app), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "tools": unsorted_tools,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+    forwarded_pin = json.loads(state.requests[-1].body.decode("utf-8"))
+    assert forwarded_pin["prompt_cache_key"] == "pinned-lane"
+    assert [t["function"]["name"] for t in forwarded_pin["tools"]] == ["zeta", "alpha"]
+    assert list(forwarded_pin["tools"][0]["function"]["parameters"]["properties"].keys()) == [
+        "b",
+        "a",
+    ]
+    with SessionStore(db_pin) as store:
+        t = store.list_turns("pin-only")[0]
+        assert t.healed is True
+        assert t.heal_actions == ("pinned_cache_key",)
+
+    # Proxy E2E: --heal-volatile-system alone must NOT mutate tools[]
+    db_vol = tmp_path / "vol_only.sqlite"
+    vol_app = create_proxy_app(
+        ProxyConfig(
+            upstream_url="http://mock.local",
+            db_path=db_vol,
+            session_id="vol-only",
+            heal=False,
+            heal_volatile_system=True,
+        ),
+        transport=httpx.ASGITransport(app=upstream_app),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=vol_app), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "tools": unsorted_tools,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": "hi"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+    forwarded_vol = json.loads(state.requests[-1].body.decode("utf-8"))
+    assert forwarded_vol["messages"][0]["content"] == expected_sys
+    assert [t["function"]["name"] for t in forwarded_vol["tools"]] == ["zeta", "alpha"]
+    assert list(forwarded_vol["tools"][0]["function"]["parameters"]["properties"].keys()) == [
+        "b",
+        "a",
+    ]

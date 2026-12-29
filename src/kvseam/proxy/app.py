@@ -575,6 +575,7 @@ def create_proxy_app(
                     heal_res = heal_request_body(
                         raw_body,
                         endpoint=endpoint,
+                        heal_tools=config.heal,
                         heal_volatile_system=config.heal_volatile_system,
                         pin_cache_key=config.pin_cache_key,
                     )
