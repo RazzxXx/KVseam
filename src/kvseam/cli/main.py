@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ from rich.text import Text
 
 from kvseam import __version__
 from kvseam.analyzer import (
+    SimulationReport,
     analyze_session,
     audit_claude_transcripts,
     diff_turns,
@@ -45,7 +47,7 @@ from kvseam.report import (
     sanitize_terminal_text,
     write_xray_report,
 )
-from kvseam.store import SessionStore
+from kvseam.store import read_turns_readonly
 
 app = typer.Typer(
     name="kvseam",
@@ -197,26 +199,67 @@ def proxy_cmd(
     session_id = session or f"sess-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     console = Console()
     use_live = live and sys.stdout.isatty()
+    any_heal = heal or heal_volatile_system or bool(pin_cache_key)
     safe_upstream = sanitize_upstream_url(upstream, redact_all_query=redact)
     captured_lock = threading.Lock()
     captured_turns: list[CapturedTurn] = []
     live_ctx: Live | None = None
+    last_render_mono = 0.0
+    last_sim_mono = 0.0
+    cached_sim: SimulationReport | None = None
+    pending_timer: threading.Timer | None = None
+    min_render_interval = 0.25
+    min_sim_interval = 2.0
+
+    def _flush_live_dashboard() -> None:
+        nonlocal last_render_mono, last_sim_mono, cached_sim, pending_timer
+        if not use_live or live_ctx is None:
+            return
+        with captured_lock:
+            pending_timer = None
+            snapshot = list(captured_turns)
+            now = time.monotonic()
+            need_sim = cached_sim is None or (now - last_sim_mono) >= min_sim_interval
+            sim_to_use = cached_sim
+            last_render_mono = now
+        if need_sim:
+            sim_to_use = simulate_what_if(snapshot, session_id=session_id)
+            with captured_lock:
+                cached_sim = sim_to_use
+                last_sim_mono = time.monotonic()
+        live_ctx.update(
+            render_live_dashboard(
+                snapshot,
+                session_id=session_id,
+                target_label=f"{safe_upstream} -> {db}",
+                heal=any_heal,
+                redact=redact,
+                include_simulation=False,
+                simulation=sim_to_use,
+            ),
+            refresh=True,
+        )
 
     def _on_turn(turn: CapturedTurn) -> None:
+        nonlocal pending_timer
         if use_live and live_ctx is not None:
+            should_flush = False
             with captured_lock:
                 captured_turns.append(turn)
-                snapshot = list(captured_turns)
-            live_ctx.update(
-                render_live_dashboard(
-                    snapshot,
-                    session_id=session_id,
-                    target_label=f"{safe_upstream} -> {db}",
-                    heal=heal or heal_volatile_system or bool(pin_cache_key),
-                    redact=redact,
-                ),
-                refresh=True,
-            )
+                now = time.monotonic()
+                if len(captured_turns) == 1 or (now - last_render_mono) >= min_render_interval:
+                    if pending_timer is not None:
+                        pending_timer.cancel()
+                        pending_timer = None
+                    should_flush = True
+                elif pending_timer is None:
+                    delay = max(0.05, min_render_interval - (now - last_render_mono))
+                    timer = threading.Timer(delay, _flush_live_dashboard)
+                    timer.daemon = True
+                    pending_timer = timer
+                    timer.start()
+            if should_flush:
+                _flush_live_dashboard()
             return
         render_turn_summary(turn, console)
 
@@ -242,12 +285,20 @@ def proxy_cmd(
             (),
             session_id=session_id,
             target_label=f"{safe_upstream} -> {db}",
-            heal=heal,
+            heal=any_heal,
             redact=redact,
+            include_simulation=False,
         )
         with Live(initial, console=console, refresh_per_second=4, screen=False) as active_live:
             live_ctx = active_live
-            uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+            try:
+                uvicorn.run(proxy_app, host=host, port=port, log_level="warning")
+            finally:
+                live_ctx = None
+                with captured_lock:
+                    if pending_timer is not None:
+                        pending_timer.cancel()
+                        pending_timer = None
         return
     if live and not sys.stdout.isatty():
         console.print("[dim]--live requested on non-TTY stdout; falling back to line logs.[/dim]")
@@ -818,16 +869,7 @@ def doctor_cmd(
 
 
 def _read_watch_snapshot(db_path: Path, session: str | None) -> tuple[str, list[CapturedTurn]]:
-    if not db_path.exists():
-        return (session or "waiting"), []
-    with SessionStore(db_path) as store:
-        if session is not None:
-            return session, store.list_turns(session)
-        sessions = store.list_sessions()
-        if not sessions:
-            return "waiting", []
-        resolved = sessions[-1].session_id
-        return resolved, store.list_turns(resolved)
+    return read_turns_readonly(db_path, session)
 
 
 @app.command("watch")
@@ -854,7 +896,11 @@ def watch_cmd(
     """Watch a live SQLite WAL session database from a second terminal."""
     console = Console()
     poll_interval = max(0.1, interval)
-    resolved_session, turns = _read_watch_snapshot(db_path, session)
+    try:
+        resolved_session, turns = _read_watch_snapshot(db_path, session)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        typer.echo(f"Error: Cannot read SQLite database '{db_path}': {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     dashboard = render_live_dashboard(
         turns,
         session_id=resolved_session,
@@ -877,18 +923,29 @@ def watch_cmd(
         ) as live_ctx:
             while True:
                 time.sleep(poll_interval)
-                resolved_session, turns = _read_watch_snapshot(db_path, session)
-                live_ctx.update(
-                    render_live_dashboard(
-                        turns,
-                        session_id=resolved_session,
-                        target_label=str(db_path),
-                        block_size=block_size,
-                        input_price_per_mtok=input_price,
-                        ttl_seconds=ttl_seconds,
-                    ),
-                    refresh=True,
-                )
+                try:
+                    resolved_session, turns = _read_watch_snapshot(db_path, session)
+                    live_ctx.update(
+                        render_live_dashboard(
+                            turns,
+                            session_id=resolved_session,
+                            target_label=str(db_path),
+                            block_size=block_size,
+                            input_price_per_mtok=input_price,
+                            ttl_seconds=ttl_seconds,
+                        ),
+                        refresh=True,
+                    )
+                except (sqlite3.Error, ValueError, OSError) as exc:
+                    live_ctx.update(
+                        Panel(
+                            "[yellow]Cannot read SQLite database: "
+                            f"{_safe_markup(str(exc))}[/yellow]",
+                            title="kvseam watch",
+                            border_style="yellow",
+                        ),
+                        refresh=True,
+                    )
     except KeyboardInterrupt:
         return
 

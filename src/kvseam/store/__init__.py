@@ -5,6 +5,7 @@ from kvseam.store.sqlite_store import (
     SessionStore,
     export_turns_jsonl,
     load_jsonl,
+    read_turns_readonly,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "SessionStore",
     "export_turns_jsonl",
     "load_jsonl",
+    "read_turns_readonly",
 ]

@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from kvseam.analyzer import analyze_session, simulate_what_if
+from kvseam.analyzer import SimulationReport, analyze_session, simulate_what_if
 from kvseam.models import CapturedTurn, RootCauseCode, TokenCountMode
 from kvseam.report.terminal import sanitize_terminal_text
 
@@ -47,6 +47,8 @@ def render_live_dashboard(
     heal: bool = False,
     redact: bool = False,
     max_rows: int = 10,
+    include_simulation: bool = True,
+    simulation: SimulationReport | None = None,
 ) -> Group:
     """Build a Rich renderable summarizing live KV-cache telemetry for *turns*."""
     ordered = sorted(turns, key=lambda t: t.seq_num)
@@ -56,13 +58,15 @@ def render_live_dashboard(
         block_size=block_size,
         ttl_seconds=ttl_seconds,
     )
-    simulation = simulate_what_if(
-        ordered,
-        session_id=session_id,
-        block_size=block_size,
-        input_price_per_mtok=input_price_per_mtok,
-        ttl_seconds=ttl_seconds,
-    )
+    active_sim = simulation
+    if active_sim is None and include_simulation:
+        active_sim = simulate_what_if(
+            ordered,
+            session_id=session_id,
+            block_size=block_size,
+            input_price_per_mtok=input_price_per_mtok,
+            ttl_seconds=ttl_seconds,
+        )
 
     mode_flags: list[str] = []
     if heal:
@@ -84,9 +88,9 @@ def render_live_dashboard(
         str(analysis.backend_cached_tokens) if analysis.backend_cached_tokens is not None else "-"
     )
     savings_val = (
-        f"est. ${simulation.est_savings_usd:.4f}"
-        if simulation.est_savings_usd is not None
-        else "Local / $0"
+        f"est. ${active_sim.est_savings_usd:.4f}"
+        if (active_sim is not None and active_sim.est_savings_usd is not None)
+        else ("-" if active_sim is None else "Local / $0")
     )
     kpi_table = Table(expand=True, show_header=True, header_style="bold cyan")
     kpi_table.add_column("Turns", justify="right")

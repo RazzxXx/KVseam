@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -30,7 +31,7 @@ from kvseam.models import (
 )
 from kvseam.proxy import ProxyConfig, create_proxy_app
 from kvseam.report import render_live_dashboard, sanitize_terminal_text, write_xray_report
-from kvseam.store import SessionStore, load_jsonl
+from kvseam.store import SessionStore, load_jsonl, read_turns_readonly
 
 runner = CliRunner()
 
@@ -547,6 +548,150 @@ def test_sanitize_terminal_text_and_live_dashboard_escaping() -> None:
     assert "\\[bold red]" not in out
     assert "[red]boom[/red]" in out
     assert "[underline]x[/underline]" in out
+
+
+def test_watch_readonly_wal_chmod444_and_corrupt_db(tmp_path: Path) -> None:
+    # 1. Active writable WAL DB: mode=ro reads newly committed WAL turns live.
+    live_db = tmp_path / "live.sqlite"
+    with SessionStore(live_db) as store:
+        raw = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "one"}]})
+        norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+        store.record_turn(
+            CapturedTurn(
+                turn_id="lw-1",
+                session_id="live-s",
+                seq_num=1,
+                timestamp_utc="2026-12-27T00:00:01+00:00",
+                provider=ProviderFormat.OPENAI_CHAT,
+                endpoint="/v1/chat/completions",
+                model="gpt-4o",
+                ttft_ms=5.0,
+                total_latency_ms=10.0,
+                status_code=200,
+                streamed=False,
+                request_raw_json=raw,
+                normalized_payload=norm,
+                telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=0),
+            )
+        )
+        sid, turns_1 = read_turns_readonly(live_db)
+        assert sid == "live-s"
+        assert len(turns_1) == 1
+
+        store.record_turn(
+            CapturedTurn(
+                turn_id="lw-2",
+                session_id="live-s",
+                seq_num=2,
+                timestamp_utc="2026-12-27T00:00:02+00:00",
+                provider=ProviderFormat.OPENAI_CHAT,
+                endpoint="/v1/chat/completions",
+                model="gpt-4o",
+                ttft_ms=6.0,
+                total_latency_ms=11.0,
+                status_code=200,
+                streamed=False,
+                request_raw_json=raw,
+                normalized_payload=norm,
+                telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=16),
+            )
+        )
+        _, turns_2 = read_turns_readonly(live_db)
+        assert len(turns_2) == 2
+
+    # 2. chmod 444 DB inside read-only dir (POSIX) -> watch --once still succeeds cleanly.
+    if os.name == "posix":
+        ro_dir = tmp_path / "ro_dir"
+        ro_dir.mkdir()
+        ro_db = ro_dir / "locked.sqlite"
+        with SessionStore(ro_db) as store:
+            raw = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "ro"}]})
+            norm = parse_request_payload(raw.encode("utf-8"), endpoint="/v1/chat/completions")
+            store.record_turn(
+                CapturedTurn(
+                    turn_id="ro-1",
+                    session_id="ro-sess",
+                    seq_num=1,
+                    timestamp_utc="2026-12-27T00:00:01+00:00",
+                    provider=ProviderFormat.OPENAI_CHAT,
+                    endpoint="/v1/chat/completions",
+                    model="gpt-4o",
+                    ttft_ms=5.0,
+                    total_latency_ms=10.0,
+                    status_code=200,
+                    streamed=False,
+                    request_raw_json=raw,
+                    normalized_payload=norm,
+                    telemetry=CacheTelemetry(prompt_tokens=16, cached_tokens=0),
+                )
+            )
+        os.chmod(ro_db, 0o444)
+        os.chmod(ro_dir, 0o555)
+        try:
+            res_ro = runner.invoke(cli_main.app, ["watch", str(ro_db), "--once"])
+            assert res_ro.exit_code == 0
+            assert "kvseam live dashboard" in res_ro.output
+            assert "gpt-4o" in res_ro.output
+        finally:
+            os.chmod(ro_dir, 0o755)
+            os.chmod(ro_db, 0o644)
+
+    # 3. Corrupt SQLite file -> exit code 1 with clean message and no traceback.
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"this is definitely not a sqlite database" * 10)
+    res_corrupt = runner.invoke(cli_main.app, ["watch", str(corrupt_db), "--once"])
+    assert res_corrupt.exit_code == 1
+    assert "Cannot read SQLite database" in res_corrupt.output
+    assert "Traceback" not in res_corrupt.output
+
+
+def test_live_dashboard_skips_simulation_and_initial_panel_reflects_surgical_heal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import kvseam.report.live as live_mod
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("simulate_what_if must not run when include_simulation=False")
+
+    monkeypatch.setattr(live_mod, "simulate_what_if", _boom)
+    render_live_dashboard((), session_id="s", target_label="t", include_simulation=False)
+
+    # Initial live panel must show HEAL when --pin-cache-key is set even without --heal.
+    captured_initial: list[Any] = []
+
+    class _FakeLive:
+        def __init__(self, initial: Any, **_kwargs: Any) -> None:
+            captured_initial.append(initial)
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def update(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(cli_main, "Live", _FakeLive)
+    monkeypatch.setattr(cli_main.uvicorn, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    cli_main.proxy_cmd(
+        upstream="http://127.0.0.1:9",
+        host="127.0.0.1",
+        port=8787,
+        db=tmp_path / "live_pin.sqlite",
+        session=None,
+        heal=False,
+        heal_volatile_system=False,
+        pin_cache_key="stable-lane",
+        redact=False,
+        live=True,
+    )
+    assert len(captured_initial) == 1
+    c = Console(width=120, record=True)
+    c.print(captured_initial[0])
+    assert "HEAL" in c.export_text()
 
 
 @pytest.mark.asyncio

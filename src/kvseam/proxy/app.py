@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -503,6 +504,12 @@ def create_proxy_app(
                 stored_turn = await asyncio.to_thread(active_store.record_turn, turn)
             except Exception as exc:
                 proxy_errors.append(f"record_turn:{type(exc).__name__}: {exc}")
+                updated_error = (
+                    _sanitize_errors_for_redaction(proxy_errors)
+                    if is_redacted
+                    else _redact_secret_text("; ".join(proxy_errors))
+                )
+                stored_turn = replace(turn, proxy_error=updated_error)
                 # Keep fail-open: never surface storage failures to the client.
 
         if config.on_turn_captured is not None:

@@ -1074,3 +1074,48 @@ def test_proxy_runtime_get_store_thread_safe_single_init(
         assert all(s is first for s in stores)
     finally:
         asyncio.run(runtime.aclose())
+
+
+async def test_proxy_record_turn_failure_propagates_to_callback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream_app, _ = create_mock_upstream(block_size=16)
+
+    for redact_mode in (False, True):
+        db_file = tmp_path / f"rt_fail_{redact_mode}.sqlite"
+        captured: list[CapturedTurn] = []
+        with SessionStore(db_file) as store:
+
+            def _broken(_turn: CapturedTurn) -> CapturedTurn:
+                raise RuntimeError("disk full SECRET_DISK_DETAIL")
+
+            monkeypatch.setattr(store, "record_turn", _broken)
+            proxy_app = create_proxy_app(
+                ProxyConfig(
+                    upstream_url="http://mock.local",
+                    db_path=db_file,
+                    session_id=f"rtf-{redact_mode}",
+                    redact=redact_mode,
+                    on_turn_captured=captured.append,
+                ),
+                store=store,
+                transport=httpx.ASGITransport(app=upstream_app),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.local"
+            ) as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert resp.status_code == 200
+
+        assert len(captured) == 1
+        err = captured[0].proxy_error
+        assert err is not None
+        assert "record_turn:RuntimeError" in err
+        if redact_mode:
+            assert "SECRET_DISK_DETAIL" not in err
+        else:
+            assert "SECRET_DISK_DETAIL" in err
